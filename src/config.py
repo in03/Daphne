@@ -1,0 +1,49 @@
+"""Configuration management using Pydantic Settings."""
+
+from pydantic_settings import BaseSettings
+from pydantic import Field
+from pathlib import Path
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables."""
+
+    # ElevenLabs
+    elevenlabs_api_key: str = Field(default="", description="ElevenLabs API key")
+    elevenlabs_agent_id: str = Field(default="", description="ElevenLabs Agent ID")
+    elevenlabs_webhook_secret: str = Field(
+        default="", description="ElevenLabs webhook HMAC secret for signature verification"
+    )
+
+    # Database
+    database_url: str = Field(
+        default="sqlite+aiosqlite:///./daphne.db",
+        description="SQLAlchemy database URL",
+    )
+
+    # Server
+    mcp_server_host: str = Field(default="localhost", description="MCP server host")
+    mcp_server_port: int = Field(default=8000, description="MCP server port")
+
+    # Twilio (optional SMS failover)
+    twilio_account_sid: str = Field(default="", description="Twilio Account SID")
+    twilio_auth_token: str = Field(default="", description="Twilio Auth Token")
+    twilio_phone_number: str = Field(default="", description="Twilio phone number")
+
+    # Scheduler
+    reminder_check_interval_seconds: int = Field(
+        default=30, description="How often to check for due reminders"
+    )
+    reminder_retry_attempts: int = Field(
+        default=3, description="Number of retry attempts for failed reminders"
+    )
+
+    model_config = {
+        "env_file": ".env",
+        "env_file_encoding": "utf-8",
+        "case_sensitive": False,
+    }
+
+
+settings = Settings()
+

@@ -1,0 +1,315 @@
+# Daphne
+
+A conversational Personal Knowledge Management System (PKMS) that leverages AI for context-aware, transactional knowledge management via text messages and voice calls.
+
+## Overview
+
+Daphne is a "scratchpad" style system that lets users manage:
+- **Lists** (watchlists, grocery lists, todo lists, etc.)
+- **Reminders** with scheduled delivery via voice call or SMS
+- **Notes** for random ideas and information
+- **Conversation context** for continuity across sessions
+
+The system is designed to work with ElevenLabs Conversational AI agents, providing tools via MCP (Model Context Protocol) and handling conversation personalization.
+
+## Architecture
+
+```
+                         ┌─────────────────────────────────────┐
+                         │         ElevenLabs Cloud            │
+                         │  ┌─────────────┐  ┌──────────────┐  │
+                         │  │ Conv. Agent │  │ Post-Call    │  │
+                         │  │ (MCP Tools) │  │ Webhooks     │  │
+                         │  └──────┬──────┘  └──────┬───────┘  │
+                         └─────────┼────────────────┼──────────┘
+                                   │                │
+              ┌────────────────────┘                └────────────────────┐
+              │ MCP Tool Calls                       POST /webhooks/     │
+              ▼                                      elevenlabs          ▼
+┌──────────────────────────────────────────────────────────────────────────┐
+│                            Your Server                                    │
+│                                                                           │
+│  ┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐  │
+│  │ FastMCP Server   │─-──▶│ SQLite Database  │◀────│ Webhook Server   │  │
+│  │ (13 Tools)       │     │                  │     │ (Transcripts)    │  │
+│  └──────────────────┘     └────────┬─────────┘     └──────────────────┘  │
+│                                    │                                      │
+│                                    ▼                                      │
+│                           ┌──────────────────┐                           │
+│                           │ APScheduler      │                           │
+│                           │ (Check Reminders)│                           │
+│                           └────────┬─────────┘                           │
+│                                    │                                      │
+│                                    ▼                                      │
+│                    ┌───────────────┴───────────────┐                     │
+│                    │                               │                      │
+│            ┌───────▼───────┐               ┌───────▼───────┐             │
+│            │ ElevenLabs    │               │ Twilio SMS    │             │
+│            │ Outbound Call │               │ (Failover)    │             │
+│            └───────────────┘               └───────────────┘             │
+└──────────────────────────────────────────────────────────────────────────┘
+```
+
+### Data Flow
+
+1. **User ↔ Agent**: User texts/calls → ElevenLabs Agent handles conversation
+2. **Agent → MCP**: Agent calls tools (add_to_list, set_reminder, etc.) via MCP
+3. **MCP → DB**: Tools read/write to SQLite database
+4. **Conversation Ends**: ElevenLabs sends transcript via post-call webhook
+5. **Webhook → DB**: Transcript saved for future context injection
+6. **Next Conversation**: Context injected via dynamic variables
+
+## Features
+
+### MCP Tools
+- `add_to_list` - Add items to named lists
+- `remove_from_list` - Remove items from lists
+- `get_list` - Retrieve list contents
+- `get_all_lists` - List all user's lists
+- `find_item` - Find which lists contain an item (for disambiguation)
+- `set_reminder` - Schedule a reminder with natural language time
+- `list_reminders` - View pending reminders
+- `cancel_user_reminder` - Cancel a pending reminder
+- `save_note` - Store a note with optional tags
+- `find_notes` - Search notes by content/tags
+- `recent_notes` - Get most recent notes
+- `save_context` - Save conversation context
+- `get_context` - Retrieve prior context
+
+### Reminder Scheduling
+- Cross-platform scheduling via APScheduler (works on Windows, macOS, Linux)
+- Natural language time parsing ("in 30 minutes", "tomorrow at 9am")
+- ElevenLabs outbound call dispatch
+- Twilio SMS failover
+- Retry logic for failed deliveries
+
+### Context Management
+- Post-call webhooks save transcripts automatically
+- Last 5 conversations injected via dynamic variables
+- No client-side transcript management needed
+
+## Installation
+
+### Using uv (recommended)
+
+```bash
+# Clone the repository
+git clone <your-repo-url>
+cd daphne
+
+# Install uv if you haven't already
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+# macOS/Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+
+# Install dependencies and create virtual environment
+uv sync
+
+# With SMS failover support (Twilio)
+uv sync --extra sms
+
+# With development dependencies
+uv sync --extra dev
+```
+
+### Using pip (alternative)
+
+```bash
+# Clone the repository
+git clone <your-repo-url>
+cd daphne
+
+# Create virtual environment
+python -m venv venv
+
+# Activate (Windows)
+.\venv\Scripts\activate
+# Activate (macOS/Linux)
+source venv/bin/activate
+
+# Install dependencies
+pip install -e .
+```
+
+## Configuration
+
+Create a `.env` file in the project root:
+
+```env
+# ElevenLabs Configuration (required)
+ELEVENLABS_API_KEY=your_api_key_here
+ELEVENLABS_AGENT_ID=your_agent_id_here
+ELEVENLABS_WEBHOOK_SECRET=your_webhook_secret_here
+
+# Database (optional, defaults to SQLite)
+DATABASE_URL=sqlite+aiosqlite:///./daphne.db
+
+# Twilio SMS Failover (optional)
+TWILIO_ACCOUNT_SID=your_account_sid
+TWILIO_AUTH_TOKEN=your_auth_token
+TWILIO_PHONE_NUMBER=+1234567890
+
+# Scheduler (optional)
+REMINDER_CHECK_INTERVAL_SECONDS=30
+REMINDER_RETRY_ATTEMPTS=3
+```
+
+## Running
+
+### Start the MCP Server
+
+```bash
+# Using uv
+uv run daphne
+
+# Or directly
+uv run python -m src.main
+```
+
+This starts both the FastMCP server and the reminder scheduler.
+
+### Start the Webhook Server (separate process)
+
+```bash
+# Using uv
+uv run daphne-webhooks
+
+# Or with uvicorn directly
+uv run uvicorn src.webhooks:app --host 0.0.0.0 --port 8080
+```
+
+## ElevenLabs Agent Setup
+
+### 1. Configure MCP Tools
+
+In your ElevenLabs agent settings, add the MCP server as a tool source. The server exposes all list, reminder, and note management tools.
+
+### 2. Configure System Prompt
+
+Use dynamic variables in your system prompt to include user context:
+
+```
+You are Daphne, a personal knowledge assistant.
+
+User's current lists: {{ user_lists }}
+Pending reminders: {{ pending_reminder_count }}
+Prior context: {{ prior_context_summary }}
+
+Help users manage their lists, set reminders, and store notes.
+When removing items that might be in multiple lists, use find_item first to check.
+```
+
+### 3. Configure Post-Call Webhooks
+
+In ElevenLabs Agents Platform Settings > Webhooks:
+
+1. Enable **Post-call transcription webhook**
+2. Set URL: `https://your-domain.com/webhooks/elevenlabs`
+3. Copy the **webhook secret** to your `.env` as `ELEVENLABS_WEBHOOK_SECRET`
+
+The webhook receives transcripts after each conversation, which are saved for context injection in future conversations.
+
+## API Reference
+
+### Webhook Endpoint
+
+#### POST /webhooks/elevenlabs
+
+Receives all ElevenLabs webhooks (post_call_transcription, call_initiation_failure).
+
+**Headers:**
+- `ElevenLabs-Signature`: HMAC signature for verification
+
+**Event Types:**
+- `post_call_transcription`: Saves transcript for context
+- `call_initiation_failure`: Logs failed outbound calls
+
+#### GET /health
+
+Health check endpoint.
+
+### Dynamic Variables
+
+These are injected at conversation start via ElevenLabs dynamic variables:
+
+| Variable | Type | Description |
+|----------|------|-------------|
+| `user_id` | string | User's unique identifier |
+| `recent_conversations` | string | Last 5 conversation transcripts |
+| `pending_reminder_count` | integer | Number of pending reminders |
+| `user_lists` | string | Comma-separated list names |
+
+## Database Schema
+
+- **users** - User accounts (identified by external_id/phone)
+- **lists** - Named lists belonging to users
+- **list_items** - Items within lists
+- **reminders** - Scheduled reminders with status tracking
+- **notes** - Freeform notes with optional tags
+- **conversation_contexts** - Saved context from prior conversations
+
+## Development
+
+### Project Structure
+
+```
+daphne/
+├── src/
+│   ├── __init__.py
+│   ├── config.py           # Pydantic settings
+│   ├── database.py         # SQLAlchemy models & queries
+│   ├── server.py           # FastMCP server with tools
+│   ├── scheduler.py        # APScheduler reminder dispatch
+│   ├── elevenlabs_client.py # ElevenLabs API client
+│   ├── webhooks.py         # FastAPI webhook handlers
+│   └── main.py             # Entry point
+├── requirements.txt
+├── README.md
+└── .env
+```
+
+### Running in Development
+
+```bash
+# Run with auto-reload (webhook server)
+uv run uvicorn src.webhooks:app --reload --port 8080
+
+# Run MCP server
+uv run python -m src.main
+```
+
+## Design Decisions
+
+### Why SQLite?
+
+- Simple setup, no external dependencies
+- Sufficient for single-user or small-scale use
+- Easy to migrate to PostgreSQL later (SQLAlchemy abstraction)
+
+### Why APScheduler?
+
+- Cross-platform (works on Windows without cron)
+- Async support
+- Can persist jobs to database
+- Lightweight compared to Celery
+
+### Why Separate Webhook Server?
+
+- MCP and HTTP webhooks have different protocols
+- Can scale independently
+- Easier to deploy behind reverse proxy
+
+## Future Enhancements
+
+- [ ] PostgreSQL support for production
+- [ ] Vector search for semantic note retrieval
+- [ ] LLM-powered conversation summarization
+- [ ] Recurring reminders
+- [ ] Multi-user authentication
+- [ ] Rate limiting for webhook endpoints
+
+## License
+
+MIT
+
