@@ -1,6 +1,6 @@
 # Daphne
 
-A conversational Personal Knowledge Management System (PKMS) that leverages AI for context-aware, transactional knowledge management via text messages and voice calls.
+A conversational Personal Knowledge Management System (PKMS) that leverages AI for context-aware, transactional knowledge management via **SMS text messages** and voice calls.
 
 ## Overview
 
@@ -10,54 +10,66 @@ Daphne is a "scratchpad" style system that lets users manage:
 - **Notes** for random ideas and information
 - **Conversation context** for continuity across sessions
 
-The system is designed to work with ElevenLabs Conversational AI agents, providing tools via MCP (Model Context Protocol) and handling conversation personalization.
+**Primary interface**: SMS text messages via Twilio → ElevenLabs Conversational AI
+
+The system uses ElevenLabs Conversational AI for natural language understanding and tool execution, with all knowledge stored locally via MCP (Model Context Protocol).
 
 ## Architecture
 
 ```
-                         ┌─────────────────────────────────────┐
-                         │         ElevenLabs Cloud            │
-                         │  ┌─────────────┐  ┌──────────────┐  │
-                         │  │ Conv. Agent │  │ Post-Call    │  │
-                         │  │ (MCP Tools) │  │ Webhooks     │  │
-                         │  └──────┬──────┘  └──────┬───────┘  │
-                         └─────────┼────────────────┼──────────┘
-                                   │                │
-              ┌────────────────────┘                └────────────────────┐
-              │ MCP Tool Calls                       POST /webhooks/     │
-              ▼                                      elevenlabs          ▼
-┌──────────────────────────────────────────────────────────────────────────┐
-│                            Your Server                                    │
-│                                                                           │
-│  ┌──────────────────┐     ┌──────────────────┐     ┌──────────────────┐  │
-│  │ FastMCP Server   │─-──▶│ SQLite Database  │◀────│ Webhook Server   │  │
-│  │ (13 Tools)       │     │                  │     │ (Transcripts)    │  │
-│  └──────────────────┘     └────────┬─────────┘     └──────────────────┘  │
-│                                    │                                      │
-│                                    ▼                                      │
-│                           ┌──────────────────┐                           │
-│                           │ APScheduler      │                           │
-│                           │ (Check Reminders)│                           │
-│                           └────────┬─────────┘                           │
-│                                    │                                      │
-│                                    ▼                                      │
-│                    ┌───────────────┴───────────────┐                     │
-│                    │                               │                      │
-│            ┌───────▼───────┐               ┌───────▼───────┐             │
-│            │ ElevenLabs    │               │ Twilio SMS    │             │
-│            │ Outbound Call │               │ (Failover)    │             │
-│            └───────────────┘               └───────────────┘             │
-└──────────────────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────────────────┐
+│                              User's Phone                                  │
+│                          SMS Text Message                                  │
+└─────────────────────────────────┬─────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                           Twilio Cloud                                     │
+│                    POST /webhooks/twilio/sms                               │
+└─────────────────────────────────┬─────────────────────────────────────────┘
+                                  │
+                                  ▼
+┌───────────────────────────────────────────────────────────────────────────┐
+│                          Daphne Webhook Server                             │
+│                                                                            │
+│   1. Receive SMS                                                           │
+│   2. Build user context (lists, reminders, prior conversations)            │
+│   3. Start ElevenLabs conversation with dynamic variables                  │
+│   4. Send user message to agent                                            │
+│   5. Wait for agent response                                               │
+│   6. Reply via Twilio SMS                                                  │
+└─────────────────────────────────┬─────────────────────────────────────────┘
+                                  │
+              ┌───────────────────┼───────────────────┐
+              │                   │                   │
+              ▼                   ▼                   ▼
+┌──────────────────┐  ┌──────────────────┐  ┌──────────────────┐
+│ ElevenLabs Cloud │  │ SQLite Database  │  │ MCP Server       │
+│                  │  │                  │  │ (Tools)          │
+│ - Agent Logic    │──│ - Users          │──│ - add_to_list    │
+│ - Tool Execution │  │ - Lists          │  │ - set_reminder   │
+│ - Context Inject │  │ - Reminders      │  │ - save_note      │
+│                  │  │ - Notes          │  │ - etc.           │
+└──────────────────┘  │ - Conversations  │  └──────────────────┘
+                      └────────┬─────────┘
+                               │
+                               ▼
+                      ┌──────────────────┐
+                      │ APScheduler      │──────▶ Reminder Calls/SMS
+                      │ (Reminders)      │
+                      └──────────────────┘
 ```
 
-### Data Flow
+### Data Flow (SMS)
 
-1. **User ↔ Agent**: User texts/calls → ElevenLabs Agent handles conversation
-2. **Agent → MCP**: Agent calls tools (add_to_list, set_reminder, etc.) via MCP
-3. **MCP → DB**: Tools read/write to SQLite database
-4. **Conversation Ends**: ElevenLabs sends transcript via post-call webhook
-5. **Webhook → DB**: Transcript saved for future context injection
-6. **Next Conversation**: Context injected via dynamic variables
+1. **User → Twilio**: User sends SMS to your Twilio number
+2. **Twilio → Webhook**: Twilio calls `/webhooks/twilio/sms` with message
+3. **Webhook → DB**: Fetch user context (lists, reminders, prior conversations)
+4. **Webhook → ElevenLabs**: Start conversation with context as dynamic variables
+5. **ElevenLabs → MCP**: Agent calls tools (add_to_list, set_reminder, etc.)
+6. **MCP → DB**: Tools read/write to SQLite database
+7. **ElevenLabs → Webhook**: Agent responds with text
+8. **Webhook → Twilio → User**: Reply sent as SMS
 
 ## Features
 
@@ -220,9 +232,74 @@ In ElevenLabs Agents Platform Settings > Webhooks:
 
 The webhook receives transcripts after each conversation, which are saved for context injection in future conversations.
 
+## Twilio SMS Setup (Main Interface)
+
+### 1. Create a Twilio Account
+
+1. Sign up at [twilio.com](https://www.twilio.com)
+2. Get your **Account SID** and **Auth Token** from the Console Dashboard
+3. Purchase a phone number with SMS capability
+
+### 2. Configure Environment Variables
+
+```env
+TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+TWILIO_AUTH_TOKEN=your_auth_token_here
+TWILIO_PHONE_NUMBER=+1234567890
+```
+
+### 3. Configure Webhook URL
+
+In the Twilio Console:
+
+1. Go to **Phone Numbers** → **Manage** → **Active Numbers**
+2. Click your phone number
+3. Under **Messaging Configuration**:
+   - **A message comes in**: Webhook
+   - **URL**: `https://your-domain.com/webhooks/twilio/sms`
+   - **HTTP Method**: POST
+4. Optionally set **Status callback URL**: `https://your-domain.com/webhooks/twilio/status`
+
+### 4. Expose Your Server
+
+For development, use Cloudflare Tunnel or ngrok:
+
+```bash
+# Using Cloudflare Tunnel (recommended)
+cloudflared tunnel --url http://localhost:8080
+
+# Or ngrok
+ngrok http 8080
+```
+
+Then update the Twilio webhook URL with the public URL.
+
 ## API Reference
 
-### Webhook Endpoint
+### Twilio SMS Endpoints
+
+#### POST /webhooks/twilio/sms
+
+Main SMS interface. Receives incoming SMS from Twilio, processes through ElevenLabs, returns response.
+
+**Form Parameters (from Twilio):**
+- `From`: Sender's phone number (E.164 format)
+- `To`: Your Twilio number
+- `Body`: Message text
+- `MessageSid`: Unique message ID
+
+**Response:** TwiML with reply message
+
+#### POST /webhooks/twilio/status
+
+Optional. Receives SMS delivery status callbacks.
+
+**Form Parameters:**
+- `MessageSid`: Message ID
+- `MessageStatus`: Status (queued, sent, delivered, failed)
+- `ErrorCode`: Error code if failed
+
+### ElevenLabs Webhook Endpoints
 
 #### POST /webhooks/elevenlabs
 
@@ -234,6 +311,8 @@ Receives all ElevenLabs webhooks (post_call_transcription, call_initiation_failu
 **Event Types:**
 - `post_call_transcription`: Saves transcript for context
 - `call_initiation_failure`: Logs failed outbound calls
+
+### Other Endpoints
 
 #### GET /health
 
@@ -323,12 +402,14 @@ uv run python -m src.main
 
 ## Future Enhancements
 
+- [x] ~~SMS interface via Twilio~~ Implemented!
+- [x] ~~Multi-user authentication~~ Admin dashboard auth
 - [ ] PostgreSQL support for production
 - [ ] Vector search for semantic note retrieval
 - [ ] LLM-powered conversation summarization
 - [ ] Recurring reminders
-- [x] ~~Multi-user authentication~~ Admin dashboard auth
 - [ ] Rate limiting for webhook endpoints
+- [ ] WhatsApp integration via Twilio
 
 ## License
 

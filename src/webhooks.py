@@ -1,21 +1,29 @@
 """
-Webhook handlers for ElevenLabs post-call events.
+Webhook handlers for ElevenLabs and Twilio.
 
-This module provides HTTP endpoints to receive webhooks from ElevenLabs:
-- Post-call transcription: Save transcripts for context in future conversations
-- Call initiation failure: Handle failed outbound calls for retries
+This module provides HTTP endpoints to receive webhooks from:
+- ElevenLabs: Post-call transcription, call initiation failure
+- Twilio: Inbound SMS messages (main user interface)
 
-These webhooks are configured in ElevenLabs Agent Settings > Webhooks.
+These webhooks are configured in:
+- ElevenLabs Agent Settings > Webhooks
+- Twilio Phone Number > Messaging Webhook
 """
 
-from typing import Any
+import asyncio
+from typing import Any, Optional
 import logging
 
-from fastapi import FastAPI, Request, HTTPException
+from fastapi import FastAPI, Request, HTTPException, Form, Response
 from pydantic import BaseModel
 
-from elevenlabs import ElevenLabs
+from elevenlabs import ElevenLabs, AsyncElevenLabs
 from elevenlabs.errors import BadRequestError
+from elevenlabs.conversational_ai.conversation import (
+    AsyncConversation,
+    AsyncAudioInterface,
+    ConversationInitiationData,
+)
 
 from fastapi.responses import HTMLResponse
 
@@ -24,6 +32,9 @@ from .database import (
     get_session,
     get_or_create_user,
     save_conversation_context,
+    get_recent_conversation_context,
+    get_pending_reminders,
+    get_all_user_lists,
     User,
     List,
     ListItem,
@@ -294,6 +305,250 @@ async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
 
     # TODO: Could notify the scheduler to retry or trigger SMS fallback
     # For now, the scheduler handles retries on its own interval
+
+
+# =========================================================================
+# TWILIO SMS WEBHOOK
+# =========================================================================
+
+
+class NoOpAudioInterface(AsyncAudioInterface):
+    """
+    A no-op audio interface for text-only conversations.
+    
+    ElevenLabs SDK requires an audio interface, but for SMS
+    we only use text messages - no audio in/out.
+    """
+
+    async def start(self, input_callback):
+        """No audio input for SMS."""
+        pass
+
+    async def stop(self):
+        """Nothing to stop."""
+        pass
+
+    async def output(self, audio: bytes):
+        """Ignore audio output for SMS."""
+        pass
+
+    async def interrupt(self):
+        """Nothing to interrupt."""
+        pass
+
+
+async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
+    """
+    Build context data for an SMS user.
+    
+    Args:
+        phone_number: The user's phone number (E.164 format)
+        
+    Returns:
+        Dictionary of dynamic variables for the conversation
+    """
+    async with await get_session() as session:
+        # Use phone number as user_id
+        user = await get_or_create_user(session, phone_number)
+        
+        # Update user's phone number if not set
+        if not user.phone_number:
+            user.phone_number = phone_number
+            await session.commit()
+        
+        # Get last 5 conversations
+        recent_contexts = await get_recent_conversation_context(session, user.id, limit=5)
+        recent_conversations = "None yet."
+        if recent_contexts:
+            convos = []
+            for i, ctx in enumerate(recent_contexts, 1):
+                convos.append(f"{i}. {ctx.summary}")
+            recent_conversations = "\n".join(convos)
+        
+        # Get pending reminders count
+        pending_reminders = await get_pending_reminders(session, user.id)
+        reminder_count = len(pending_reminders)
+        
+        # Get list names
+        user_lists = await get_all_user_lists(session, user.id)
+        list_names = [lst.name for lst in user_lists[:5]]
+        
+        return {
+            "user_id": phone_number,
+            "recent_conversations": recent_conversations,
+            "pending_reminder_count": reminder_count,
+            "user_lists": ", ".join(list_names) if list_names else "None yet.",
+        }
+
+
+async def process_sms_with_elevenlabs(
+    phone_number: str,
+    message: str,
+    timeout_seconds: float = 30.0,
+) -> str:
+    """
+    Process an SMS message through ElevenLabs conversational AI.
+    
+    Creates a text-only conversation, sends the user's message,
+    waits for the agent response, then closes the session.
+    
+    Args:
+        phone_number: User's phone number (used as user_id)
+        message: The user's SMS message text
+        timeout_seconds: Maximum time to wait for agent response
+        
+    Returns:
+        The agent's text response
+    """
+    if not settings.elevenlabs_api_key or not settings.elevenlabs_agent_id:
+        logger.error("ElevenLabs API key or Agent ID not configured")
+        return "Sorry, I'm not configured properly. Please try again later."
+    
+    # Build user context
+    try:
+        dynamic_vars = await build_user_context_for_sms(phone_number)
+    except Exception as e:
+        logger.error(f"Failed to build user context: {e}")
+        dynamic_vars = {"user_id": phone_number}
+    
+    # Create async ElevenLabs client
+    client = AsyncElevenLabs(api_key=settings.elevenlabs_api_key)
+    
+    # Track the agent's response
+    agent_response_parts: list[str] = []
+    response_complete = asyncio.Event()
+    
+    async def on_agent_response(response: str):
+        """Called when agent finishes responding."""
+        agent_response_parts.append(response)
+        response_complete.set()
+    
+    # Create conversation config with dynamic variables
+    config = ConversationInitiationData(
+        dynamic_variables=dynamic_vars,
+        user_id=phone_number,
+    )
+    
+    # Create the conversation
+    conversation = AsyncConversation(
+        client=client,
+        agent_id=settings.elevenlabs_agent_id,
+        user_id=phone_number,
+        requires_auth=True,  # Use signed URL
+        audio_interface=NoOpAudioInterface(),
+        config=config,
+        callback_agent_response=on_agent_response,
+    )
+    
+    try:
+        # Start the session
+        await conversation.start_session()
+        
+        # Wait a moment for connection to establish
+        await asyncio.sleep(0.5)
+        
+        # Send the user's message
+        await conversation.send_user_message(message)
+        
+        # Wait for response with timeout
+        try:
+            await asyncio.wait_for(
+                response_complete.wait(),
+                timeout=timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(f"Timeout waiting for ElevenLabs response for {phone_number}")
+            return "Sorry, I'm taking too long to respond. Please try again."
+        
+        # Get the response
+        if agent_response_parts:
+            return agent_response_parts[-1]  # Return the last complete response
+        else:
+            return "I didn't have anything to say. How can I help you?"
+            
+    except Exception as e:
+        logger.error(f"Error in ElevenLabs conversation: {e}")
+        return "Sorry, something went wrong. Please try again."
+    finally:
+        # Clean up
+        try:
+            await conversation.end_session()
+        except Exception:
+            pass
+
+
+def format_twilio_response(message: str) -> Response:
+    """
+    Format a response in TwiML format for Twilio.
+    
+    Args:
+        message: The text message to send back
+        
+    Returns:
+        FastAPI Response with TwiML content
+    """
+    twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+    <Message>{message}</Message>
+</Response>"""
+    return Response(content=twiml, media_type="application/xml")
+
+
+@app.post("/webhooks/twilio/sms")
+async def handle_twilio_sms(
+    From: str = Form(...),
+    To: str = Form(...),
+    Body: str = Form(...),
+    MessageSid: str = Form(None),
+):
+    """
+    Handle incoming SMS messages from Twilio.
+    
+    This is the main entry point for SMS-based interactions with Daphne.
+    
+    Twilio sends:
+    - From: The sender's phone number (E.164 format, e.g., +1234567890)
+    - To: Your Twilio number
+    - Body: The message text
+    - MessageSid: Unique message identifier
+    
+    Configure this URL in Twilio Console:
+    Phone Numbers > Your Number > Messaging > Webhook URL
+    """
+    phone_number = From
+    message_text = Body.strip()
+    
+    logger.info(f"Received SMS from {phone_number}: {message_text[:50]}...")
+    
+    if not message_text:
+        return format_twilio_response("I didn't receive any message. What can I help you with?")
+    
+    # Process through ElevenLabs
+    response = await process_sms_with_elevenlabs(phone_number, message_text)
+    
+    logger.info(f"Responding to {phone_number}: {response[:50]}...")
+    
+    return format_twilio_response(response)
+
+
+@app.post("/webhooks/twilio/status")
+async def handle_twilio_status(
+    MessageSid: str = Form(None),
+    MessageStatus: str = Form(None),
+    From: str = Form(None),
+    To: str = Form(None),
+    ErrorCode: str = Form(None),
+):
+    """
+    Handle SMS status callbacks from Twilio.
+    
+    This is optional but useful for tracking delivery status.
+    """
+    logger.info(
+        f"SMS status update: {MessageSid} -> {MessageStatus}"
+        f"{f' (error: {ErrorCode})' if ErrorCode else ''}"
+    )
+    return {"status": "ok"}
 
 
 # =========================================================================
