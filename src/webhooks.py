@@ -17,12 +17,21 @@ from pydantic import BaseModel
 from elevenlabs import ElevenLabs
 from elevenlabs.errors import BadRequestError
 
+from fastapi.responses import HTMLResponse
+
 from .config import settings
 from .database import (
     get_session,
     get_or_create_user,
     save_conversation_context,
+    User,
+    List,
+    ListItem,
+    Reminder,
+    Note,
+    ConversationContext,
 )
+from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +63,7 @@ class TranscriptTurn(BaseModel):
     """A single turn in the conversation transcript."""
 
     role: str
-    message: str
+    message: str | None = None  # Can be None for tool calls or interruptions
     time_in_call_secs: int | None = None
 
 
@@ -129,6 +138,9 @@ def format_transcript(transcript: list[TranscriptTurn]) -> str:
 
     lines = []
     for turn in transcript:
+        # Skip turns without messages (e.g., tool calls)
+        if not turn.message:
+            continue
         role = "User" if turn.role == "user" else "Agent"
         # Truncate long messages
         message = turn.message
@@ -282,6 +294,202 @@ async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
 
     # TODO: Could notify the scheduler to retry or trigger SMS fallback
     # For now, the scheduler handles retries on its own interval
+
+
+# =========================================================================
+# ADMIN DASHBOARD
+# =========================================================================
+
+def check_admin_token(request: Request, token: str | None) -> bool:
+    """Check if the provided token matches the admin token."""
+    if not settings.admin_token:
+        return True  # No auth required if not configured
+    auth_header = request.headers.get("Authorization", "")
+    header_token = auth_header.replace("Bearer ", "") if auth_header.startswith("Bearer ") else None
+    provided_token = token or header_token
+    return provided_token == settings.admin_token
+
+
+@app.get("/admin/login", response_class=HTMLResponse)
+async def admin_login():
+    """Login page for admin dashboard."""
+    html = """<!DOCTYPE html>
+<html>
+<head>
+    <title>Daphne Admin - Login</title>
+    <meta charset="utf-8">
+    <style>
+        body { font-family: system-ui, sans-serif; background: #1a1a2e; color: #eee; 
+               display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+        .login-box { background: #2a2a4e; padding: 2rem; border-radius: 8px; width: 300px; }
+        h1 { color: #00d4ff; margin-bottom: 1.5rem; font-size: 1.5rem; }
+        input { width: 100%; padding: 0.75rem; margin-bottom: 1rem; border: 1px solid #444; 
+                border-radius: 4px; background: #1a1a2e; color: #eee; box-sizing: border-box; }
+        button { width: 100%; padding: 0.75rem; background: #00d4ff; color: #000; border: none; 
+                 border-radius: 4px; cursor: pointer; font-weight: bold; }
+        button:hover { background: #00b8e6; }
+        .error { color: #ff6b6b; margin-bottom: 1rem; display: none; }
+    </style>
+</head>
+<body>
+    <div class="login-box">
+        <h1>🌸 Daphne Admin</h1>
+        <div class="error" id="error">Invalid token</div>
+        <input type="password" id="token" placeholder="Admin Token" autofocus>
+        <button onclick="login()">Login</button>
+    </div>
+    <script>
+        // Check if already logged in
+        if (localStorage.getItem('daphne_admin_token')) {
+            window.location.href = '/admin';
+        }
+        
+        function login() {
+            const token = document.getElementById('token').value;
+            fetch('/admin', { headers: { 'Authorization': 'Bearer ' + token } })
+                .then(r => {
+                    if (r.ok) {
+                        localStorage.setItem('daphne_admin_token', token);
+                        window.location.href = '/admin';
+                    } else {
+                        document.getElementById('error').style.display = 'block';
+                    }
+                });
+        }
+        
+        document.getElementById('token').addEventListener('keypress', e => {
+            if (e.key === 'Enter') login();
+        });
+    </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_dashboard(request: Request, token: str | None = None):
+    """Simple admin dashboard showing all database content in tables."""
+    if not check_admin_token(request, token):
+        # Return page that checks localStorage and redirects
+        html = """<!DOCTYPE html>
+<html>
+<head><title>Daphne Admin</title></head>
+<body>
+<script>
+    const token = localStorage.getItem('daphne_admin_token');
+    if (token) {
+        fetch('/admin', { headers: { 'Authorization': 'Bearer ' + token } })
+            .then(r => {
+                if (r.ok) return r.text();
+                localStorage.removeItem('daphne_admin_token');
+                window.location.href = '/admin/login';
+            })
+            .then(html => {
+                if (html) document.write(html);
+            });
+    } else {
+        window.location.href = '/admin/login';
+    }
+</script>
+</body>
+</html>"""
+        return HTMLResponse(content=html)
+    
+    async with await get_session() as session:
+        users = (await session.execute(select(User))).scalars().all()
+        lists = (await session.execute(select(List))).scalars().all()
+        items = (await session.execute(select(ListItem))).scalars().all()
+        reminders = (await session.execute(select(Reminder))).scalars().all()
+        notes = (await session.execute(select(Note).limit(50))).scalars().all()
+        convos = (await session.execute(select(ConversationContext).limit(20))).scalars().all()
+    
+    def table(headers: list[str], rows: list[list]) -> str:
+        if not rows:
+            return "<p><em>No data</em></p>"
+        html = "<table><tr>" + "".join(f"<th>{h}</th>" for h in headers) + "</tr>"
+        for row in rows:
+            html += "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>"
+        return html + "</table>"
+    
+    def truncate(s: str, n: int = 80) -> str:
+        return (s[:n] + "...") if s and len(s) > n else (s or "")
+    
+    users_table = table(
+        ["ID", "External ID", "Phone", "Created"],
+        [[u.id, u.external_id, u.phone_number or "-", u.created_at.strftime("%Y-%m-%d %H:%M")] for u in users]
+    )
+    
+    lists_table = table(
+        ["ID", "User ID", "Name", "Type", "Created"],
+        [[l.id, l.user_id, l.name, l.list_type or "-", l.created_at.strftime("%Y-%m-%d %H:%M")] for l in lists]
+    )
+    
+    items_table = table(
+        ["ID", "List ID", "Content", "Created"],
+        [[i.id, i.list_id, truncate(i.content), i.created_at.strftime("%Y-%m-%d %H:%M")] for i in items]
+    )
+    
+    reminders_table = table(
+        ["ID", "User ID", "Content", "Scheduled", "Status", "Retries"],
+        [[r.id, r.user_id, truncate(r.content), r.scheduled_at.strftime("%Y-%m-%d %H:%M"), r.status, r.retry_count] for r in reminders]
+    )
+    
+    notes_table = table(
+        ["ID", "User ID", "Content", "Tags", "Created"],
+        [[n.id, n.user_id, truncate(n.content), n.tags or "-", n.created_at.strftime("%Y-%m-%d %H:%M")] for n in notes]
+    )
+    
+    convos_table = table(
+        ["ID", "User ID", "Conv ID", "Summary", "Created"],
+        [[c.id, c.user_id, truncate(c.conversation_id or "-", 20), truncate(c.summary), c.created_at.strftime("%Y-%m-%d %H:%M")] for c in convos]
+    )
+    
+    html = f"""<!DOCTYPE html>
+<html>
+<head>
+    <title>Daphne Admin</title>
+    <meta charset="utf-8">
+    <style>
+        body {{ font-family: system-ui, sans-serif; margin: 2rem; background: #1a1a2e; color: #eee; }}
+        h1 {{ color: #00d4ff; }}
+        h2 {{ color: #ff6b9d; margin-top: 2rem; border-bottom: 1px solid #444; padding-bottom: 0.5rem; }}
+        table {{ border-collapse: collapse; width: 100%; margin: 1rem 0; }}
+        th, td {{ border: 1px solid #444; padding: 0.5rem; text-align: left; }}
+        th {{ background: #2a2a4e; }}
+        tr:nth-child(even) {{ background: #222244; }}
+        em {{ color: #888; }}
+    </style>
+</head>
+<body>
+    <div style="display: flex; justify-content: space-between; align-items: center;">
+        <h1>Daphne Admin</h1>
+        <button onclick="localStorage.removeItem('daphne_admin_token'); location.href='/admin/login';" 
+                style="padding: 0.5rem 1rem; background: #ff6b6b; border: none; border-radius: 4px; color: #fff; cursor: pointer;">
+            Logout
+        </button>
+    </div>
+    
+    <h2>Users ({len(users)})</h2>
+    {users_table}
+    
+    <h2>Lists ({len(lists)})</h2>
+    {lists_table}
+    
+    <h2>List Items ({len(items)})</h2>
+    {items_table}
+    
+    <h2>Reminders ({len(reminders)})</h2>
+    {reminders_table}
+    
+    <h2>Notes ({len(notes)})</h2>
+    {notes_table}
+    
+    <h2>Conversations ({len(convos)})</h2>
+    {convos_table}
+</body>
+</html>"""
+    
+    return HTMLResponse(content=html)
 
 
 @app.get("/health")

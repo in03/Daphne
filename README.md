@@ -142,6 +142,10 @@ ELEVENLABS_API_KEY=your_api_key_here
 ELEVENLABS_AGENT_ID=your_agent_id_here
 ELEVENLABS_WEBHOOK_SECRET=your_webhook_secret_here
 
+# Authentication (recommended for production)
+MCP_AUTH_TOKEN=your_mcp_bearer_token
+ADMIN_TOKEN=your_admin_dashboard_token
+
 # Database (optional, defaults to SQLite)
 DATABASE_URL=sqlite+aiosqlite:///./daphne.db
 
@@ -183,7 +187,13 @@ uv run uvicorn src.webhooks:app --host 0.0.0.0 --port 8080
 
 ### 1. Configure MCP Tools
 
-In your ElevenLabs agent settings, add the MCP server as a tool source. The server exposes all list, reminder, and note management tools.
+In your ElevenLabs agent settings, add the MCP server:
+
+- **URL**: `https://your-domain.com/mcp`
+- **Transport**: `Streamable HTTP`
+- **Auth Header** (if `MCP_AUTH_TOKEN` set): `Authorization: Bearer your_token`
+
+The server exposes all list, reminder, and note management tools.
 
 ### 2. Configure System Prompt
 
@@ -229,6 +239,15 @@ Receives all ElevenLabs webhooks (post_call_transcription, call_initiation_failu
 
 Health check endpoint.
 
+#### GET /admin
+
+Admin dashboard showing all database content (users, lists, reminders, notes, conversations).
+
+**Authentication:** Requires `ADMIN_TOKEN` if set. Access via:
+- Login page: `/admin/login` (stores token in localStorage)
+- Query param: `/admin?token=your_token`
+- Header: `Authorization: Bearer your_token`
+
 ### Dynamic Variables
 
 These are injected at conversation start via ElevenLabs dynamic variables:
@@ -261,10 +280,12 @@ daphne/
 │   ├── database.py         # SQLAlchemy models & queries
 │   ├── server.py           # FastMCP server with tools
 │   ├── scheduler.py        # APScheduler reminder dispatch
-│   ├── elevenlabs_client.py # ElevenLabs API client
-│   ├── webhooks.py         # FastAPI webhook handlers
+│   ├── elevenlabs_client.py # ElevenLabs SDK client
+│   ├── webhooks.py         # FastAPI webhook + admin dashboard
 │   └── main.py             # Entry point
-├── requirements.txt
+├── docs/
+│   └── system-prompt.md    # Recommended agent system prompt
+├── pyproject.toml          # Project config & dependencies
 ├── README.md
 └── .env
 ```
@@ -306,7 +327,7 @@ uv run python -m src.main
 - [ ] Vector search for semantic note retrieval
 - [ ] LLM-powered conversation summarization
 - [ ] Recurring reminders
-- [ ] Multi-user authentication
+- [x] ~~Multi-user authentication~~ Admin dashboard auth
 - [ ] Rate limiting for webhook endpoints
 
 ## License

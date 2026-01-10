@@ -27,11 +27,16 @@ logger = logging.getLogger(__name__)
 
 
 async def run_mcp_server():
-    """Run the FastMCP server."""
+    """Run the FastMCP server in HTTP mode for remote access."""
     from .server import mcp
 
-    # FastMCP handles its own event loop
-    await mcp.run_async()
+    # Run in streamable-http mode for ElevenLabs to connect remotely
+    # ElevenLabs supports: "sse" and "streamable-http"
+    await mcp.run_http_async(
+        host=settings.mcp_server_host,
+        port=settings.mcp_server_port,
+        transport="streamable-http",  # ElevenLabs compatible
+    )
 
 
 async def run_scheduler():

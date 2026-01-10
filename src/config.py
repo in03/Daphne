@@ -22,8 +22,10 @@ class Settings(BaseSettings):
     )
 
     # Server
-    mcp_server_host: str = Field(default="localhost", description="MCP server host")
+    mcp_server_host: str = Field(default="0.0.0.0", description="MCP server host")
     mcp_server_port: int = Field(default=8000, description="MCP server port")
+    mcp_auth_token: str = Field(default="", description="Bearer token for MCP server authentication")
+    admin_token: str = Field(default="", description="Token for admin dashboard access")
 
     # Twilio (optional SMS failover)
     twilio_account_sid: str = Field(default="", description="Twilio Account SID")

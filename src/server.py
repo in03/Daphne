@@ -6,14 +6,14 @@ to be used by ElevenLabs conversational AI agents.
 """
 
 from datetime import datetime, timezone, timedelta
-from typing import Optional, Any
-import json
+from typing import Optional
 import re
 
 from fastmcp import FastMCP
+from fastmcp.server.auth import StaticTokenVerifier
 
+from .config import settings
 from .database import (
-    init_db,
     get_session,
     get_or_create_user,
     get_or_create_list,
@@ -32,6 +32,17 @@ from .database import (
     get_recent_conversation_context,
 )
 
+# Configure auth if token is set
+_auth = None
+if settings.mcp_auth_token:
+    import logging
+    _logger = logging.getLogger(__name__)
+    _logger.info(f"MCP auth enabled, token length: {len(settings.mcp_auth_token)}")
+    # StaticTokenVerifier expects dict of token -> claims
+    _auth = StaticTokenVerifier(
+        tokens={settings.mcp_auth_token: {"client_id": "elevenlabs", "scopes": ["mcp:tools"]}}
+    )
+
 # Initialize FastMCP server
 mcp = FastMCP(
     name="daphne",
@@ -46,6 +57,7 @@ mcp = FastMCP(
     For ambiguous requests, take the "least destructive action" - 
     prefer doing nothing or asking for clarification over deleting data.
     """,
+    auth=_auth,
 )
 
 
@@ -445,14 +457,4 @@ async def get_context(user_id: str) -> str:
         return "Recent context:\n" + "\n".join(context_text)
 
 
-# ============================================================================
-# STARTUP
-# ============================================================================
-
-
-@mcp.on_startup
-async def startup():
-    """Initialize the database on server startup."""
-    await init_db()
-    print("Daphne MCP server started. Database initialized.")
 
