@@ -1,206 +1,238 @@
 # Deployment Guide
 
-This guide covers deploying Daphne to a Proxmox LXC container with systemd services for production-like reliability.
+This guide covers deploying Daphne to a Linux server with systemd services.
 
 ## Overview
 
-- **LXC Container**: Lightweight, native to Proxmox
-- **Systemd Services**: Process management, auto-restart, logging
-- **Git-based Deployment**: Simple `git pull` to update
 - **Two Services**: MCP server + Webhook server
+- **Neo4j**: Graph database (can be local or remote)
+- **Systemd**: Process management, auto-restart, logging
+- **Install Script**: Automates most setup
 
-## Setup
-
-### 1. Create LXC Container
-
-In Proxmox:
-1. Create new LXC container (Ubuntu 22.04 or Debian 12 recommended)
-2. Allocate resources (1GB RAM, 2 CPU cores minimum)
-3. Set network bridge
-4. Start container
-
-### 2. Initial Setup
+## Quick Start
 
 ```bash
-# SSH into container
-ssh root@<container-ip>
+# Clone the repo
+git clone https://github.com/your-username/daphne.git
+cd daphne
 
-# Update system
-apt update && apt upgrade -y
+# Run installer (as root)
+sudo ./scripts/install-service.sh
 
-# Install dependencies
-apt install -y python3 python3-pip python3-venv git
-
-# Install uv (recommended) or use pip
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source $HOME/.cargo/env
-
-# Create app user (optional but recommended)
-adduser --disabled-password --gecos "" daphne
-su - daphne
-
-# Clone repository
-git clone https://github.com/your-username/Daphne.git /home/daphne/daphne
-cd /home/daphne/daphne
-
-# Create .env file
-cp .env.example .env
-nano .env  # Edit with your config
-```
-
-### 3. Install Application
-
-```bash
-# Install dependencies
-uv sync
-
-# Or with pip
-python3 -m venv venv
-source venv/bin/activate
-pip install -e .
-```
-
-### 4. Create Systemd Services
-
-Create service files:
-
-**`/etc/systemd/system/daphne-mcp.service`**
-```ini
-[Unit]
-Description=Daphne MCP Server
-After=network.target
-
-[Service]
-Type=simple
-User=daphne
-WorkingDirectory=/home/daphne/daphne
-Environment="PATH=/home/daphne/daphne/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/daphne/daphne/.venv/bin/python -m src.main
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-# Environment variables (or use .env file)
-# EnvironmentFile=/home/daphne/daphne/.env
-
-[Install]
-WantedBy=multi-user.target
-```
-
-**`/etc/systemd/system/daphne-webhooks.service`**
-```ini
-[Unit]
-Description=Daphne Webhook Server
-After=network.target
-
-[Service]
-Type=simple
-User=daphne
-WorkingDirectory=/home/daphne/daphne
-Environment="PATH=/home/daphne/daphne/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/daphne/daphne/.venv/bin/python -m src.webhooks
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-# Environment variables (or use .env file)
-# EnvironmentFile=/home/daphne/daphne/.env
-
-[Install]
-WantedBy=multi-user.target
-```
-
-If using `uv`:
-```ini
-ExecStart=/home/daphne/.local/bin/uv run daphne
-# or
-ExecStart=/home/daphne/daphne/.venv/bin/daphne
-```
-
-### 5. Enable and Start Services
-
-```bash
-# Reload systemd
-systemctl daemon-reload
-
-# Enable services (start on boot)
-systemctl enable daphne-mcp.service
-systemctl enable daphne-webhooks.service
+# Edit configuration
+sudo nano /opt/daphne/.env
 
 # Start services
-systemctl start daphne-mcp.service
-systemctl start daphne-webhooks.service
+sudo systemctl start daphne daphne-webhooks
 
-# Check status
-systemctl status daphne-mcp.service
-systemctl status daphne-webhooks.service
+# Enable on boot
+sudo systemctl enable daphne daphne-webhooks
 ```
 
-## Deployment Workflow
+## Prerequisites
 
-### Update Application
+### Neo4j
+
+Daphne requires a Neo4j database. Options:
+
+**Option 1: Local Neo4j (recommended for self-hosting)**
 
 ```bash
-cd /home/daphne/daphne
-git pull
-# If dependencies changed:
-uv sync  # or: source venv/bin/activate && pip install -e .
-systemctl restart daphne-mcp.service
-systemctl restart daphne-webhooks.service
+# Ubuntu/Debian
+wget -O - https://debian.neo4j.com/neotechnology.gpg.key | sudo apt-key add -
+echo 'deb https://debian.neo4j.com stable latest' | sudo tee /etc/apt/sources.list.d/neo4j.list
+sudo apt update
+sudo apt install neo4j
+
+# Start and enable
+sudo systemctl start neo4j
+sudo systemctl enable neo4j
+
+# Set password (default user: neo4j)
+cypher-shell -u neo4j -p neo4j
+# You'll be prompted to change the password
+```
+
+**Option 2: Neo4j Aura (managed cloud)**
+
+1. Create free account at https://neo4j.com/cloud/aura/
+2. Create a database
+3. Use the connection URI in your `.env`
+
+### ElevenLabs
+
+1. Create account at https://elevenlabs.io
+2. Create a Conversational AI agent
+3. Get API key and Agent ID
+4. Configure MCP server URL in agent settings
+
+### Twilio (for SMS)
+
+1. Create account at https://www.twilio.com
+2. Get a phone number
+3. Configure webhook URL: `https://your-domain.com/webhooks/twilio/sms`
+
+## Manual Installation
+
+If you prefer not to use the install script:
+
+### 1. Create Service User
+
+```bash
+sudo useradd --system --no-create-home --shell /bin/false daphne
+sudo mkdir -p /opt/daphne
+```
+
+### 2. Copy Files
+
+```bash
+sudo cp -r src pyproject.toml uv.lock /opt/daphne/
+```
+
+### 3. Create Virtual Environment
+
+```bash
+cd /opt/daphne
+
+# Using uv (recommended)
+curl -LsSf https://astral.sh/uv/install.sh | sh
+uv venv .venv
+uv pip install -e .
+
+# Or using pip
+python3 -m venv .venv
+.venv/bin/pip install -e .
+```
+
+### 4. Create Configuration
+
+```bash
+sudo nano /opt/daphne/.env
+```
+
+Required variables:
+```bash
+# ElevenLabs
+ELEVENLABS_API_KEY=your_api_key
+ELEVENLABS_AGENT_ID=your_agent_id
+
+# Neo4j
+NEO4J_URI=bolt://localhost:7687
+NEO4J_USERNAME=neo4j
+NEO4J_PASSWORD=your_password
+NEO4J_DATABASE=neo4j
+
+# Servers
+MCP_SERVER_HOST=0.0.0.0
+MCP_SERVER_PORT=8000
+WEBHOOK_HOST=0.0.0.0
+WEBHOOK_PORT=8001
+
+# Twilio (optional)
+TWILIO_ACCOUNT_SID=your_sid
+TWILIO_AUTH_TOKEN=your_token
+TWILIO_PHONE_NUMBER=+1234567890
+```
+
+### 5. Install Systemd Services
+
+```bash
+sudo cp scripts/daphne.service /etc/systemd/system/
+sudo cp scripts/daphne-webhooks.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+### 6. Set Permissions
+
+```bash
+sudo chown -R daphne:daphne /opt/daphne
+```
+
+## Service Management
+
+### Start/Stop
+
+```bash
+# Start
+sudo systemctl start daphne
+sudo systemctl start daphne-webhooks
+
+# Stop
+sudo systemctl stop daphne
+sudo systemctl stop daphne-webhooks
+
+# Restart
+sudo systemctl restart daphne daphne-webhooks
+```
+
+### Enable on Boot
+
+```bash
+sudo systemctl enable daphne daphne-webhooks
+```
+
+### Check Status
+
+```bash
+sudo systemctl status daphne
+sudo systemctl status daphne-webhooks
 ```
 
 ### View Logs
 
 ```bash
-# View logs
-journalctl -u daphne-mcp.service -f
-journalctl -u daphne-webhooks.service -f
+# Follow logs
+sudo journalctl -u daphne -f
+sudo journalctl -u daphne-webhooks -f
 
-# View last 100 lines
-journalctl -u daphne-mcp.service -n 100
+# Last 100 lines
+sudo journalctl -u daphne -n 100
 
-# View logs since boot
-journalctl -u daphne-mcp.service -b
+# Since last boot
+sudo journalctl -u daphne -b
+
+# Both services
+sudo journalctl -u daphne -u daphne-webhooks -f
 ```
 
-### Monitor Services
+## Updating
 
 ```bash
-# Check status
-systemctl status daphne-mcp.service
-systemctl status daphne-webhooks.service
+cd /path/to/daphne-repo
+git pull
 
-# Check if running
-systemctl is-active daphne-mcp.service
-systemctl is-active daphne-webhooks.service
+# Re-run installer to update files
+sudo ./scripts/install-service.sh
 
-# Restart services
-systemctl restart daphne-mcp.service
-systemctl restart daphne-webhooks.service
+# Or manually copy and restart
+sudo cp -r src /opt/daphne/
+sudo systemctl restart daphne daphne-webhooks
 ```
 
 ## Network Configuration
 
-### Expose Ports (if needed)
+### Ports
 
-In Proxmox container config:
-- Port 8000 → MCP server
-- Port 8080 → Webhook server
+| Service | Default Port | Purpose |
+|---------|--------------|---------|
+| daphne | 8000 | MCP server (for ElevenLabs agent) |
+| daphne-webhooks | 8001 | Webhook server (Twilio SMS, ElevenLabs callbacks) |
+| neo4j | 7687 | Bolt protocol |
+| neo4j | 7474 | HTTP (browser UI) |
 
-Or use reverse proxy (nginx/caddy) in container or host.
-
-### Firewall (if using ufw)
+### Firewall
 
 ```bash
-ufw allow 8000/tcp  # MCP server
-ufw allow 8080/tcp  # Webhook server
+# Using ufw
+sudo ufw allow 8000/tcp  # MCP server
+sudo ufw allow 8001/tcp  # Webhook server
+
+# Neo4j (if remote access needed)
+sudo ufw allow 7687/tcp
+sudo ufw allow 7474/tcp
 ```
 
-## Reverse Proxy (Optional)
-
-### Nginx Example
+### Reverse Proxy (Nginx)
 
 ```nginx
 # /etc/nginx/sites-available/daphne
@@ -208,6 +240,17 @@ server {
     listen 80;
     server_name daphne.yourdomain.com;
 
+    # Webhook server (Twilio, ElevenLabs callbacks)
+    location /webhooks {
+        proxy_pass http://localhost:8001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # MCP server (ElevenLabs agent connection)
     location /mcp {
         proxy_pass http://localhost:8000;
         proxy_http_version 1.1;
@@ -216,132 +259,114 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
     }
-
-    location / {
-        proxy_pass http://localhost:8080;
+    
+    # Admin dashboard
+    location /admin {
+        proxy_pass http://localhost:8001;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
     }
 }
 ```
 
-## Development vs Production
-
-### Development (with reload)
-
-For development, you can run services manually with reload:
-
+Enable with SSL:
 ```bash
-# Terminal 1
-cd /home/daphne/daphne
-source .venv/bin/activate  # or use uv
-DAPHNE_RELOAD=1 python -m src.main
-
-# Terminal 2
-cd /home/daphne/daphne
-source .venv/bin/activate
-python -m src.webhooks  # reload enabled by default
+sudo ln -s /etc/nginx/sites-available/daphne /etc/nginx/sites-enabled/
+sudo certbot --nginx -d daphne.yourdomain.com
+sudo systemctl reload nginx
 ```
-
-Or create separate dev services that use reload.
-
-### Production (systemd)
-
-Systemd services run without reload for stability.
 
 ## Backup
 
-### Database Backup
+### Neo4j Backup
 
 ```bash
-# Create backup script
-cat > /home/daphne/backup-db.sh << 'EOF'
-#!/bin/bash
-BACKUP_DIR=/home/daphne/backups
-mkdir -p $BACKUP_DIR
-cp /home/daphne/daphne/daphne.db $BACKUP_DIR/daphne-$(date +%Y%m%d-%H%M%S).db
-# Keep last 7 days
-find $BACKUP_DIR -name "daphne-*.db" -mtime +7 -delete
-EOF
+# Stop Neo4j
+sudo systemctl stop neo4j
 
-chmod +x /home/daphne/backup-db.sh
+# Backup data directory
+sudo tar -czf neo4j-backup-$(date +%Y%m%d).tar.gz /var/lib/neo4j/data
 
-# Add to crontab
-crontab -e
-# Add: 0 2 * * * /home/daphne/backup-db.sh
+# Restart
+sudo systemctl start neo4j
 ```
+
+For online backups, use `neo4j-admin backup` (Enterprise) or neo4j-dump (Community).
 
 ## Troubleshooting
 
-### Service won't start
+### Service Won't Start
 
 ```bash
 # Check logs
-journalctl -u daphne-mcp.service -n 50
-journalctl -u daphne-webhooks.service -n 50
-
-# Check if port is in use
-netstat -tulpn | grep -E '8000|8080'
+sudo journalctl -u daphne -n 50 --no-pager
 
 # Test manually
-cd /home/daphne/daphne
-source .venv/bin/activate
-python -m src.main  # Should show errors
+cd /opt/daphne
+sudo -u daphne .venv/bin/daphne
 ```
 
-### Permission issues
+### Connection to Neo4j Failed
 
 ```bash
-# Ensure user owns directory
-chown -R daphne:daphne /home/daphne/daphne
+# Check Neo4j is running
+sudo systemctl status neo4j
 
-# Check file permissions
-ls -la /home/daphne/daphne
+# Test connection
+cypher-shell -u neo4j -p your_password
+
+# Check .env credentials
+cat /opt/daphne/.env | grep NEO4J
 ```
 
-### Database issues
+### Permission Issues
 
 ```bash
-# Check database file
-ls -lh /home/daphne/daphne/daphne.db
+# Reset ownership
+sudo chown -R daphne:daphne /opt/daphne
 
-# Check permissions
-chmod 644 /home/daphne/daphne/daphne.db
+# Check service is running as correct user
+ps aux | grep daphne
 ```
 
-## Alternative: Docker Compose (Simpler Container Option)
+### Port Already in Use
 
-If you prefer containers but want simplicity:
+```bash
+# Find what's using the port
+sudo ss -tulpn | grep 8000
+sudo ss -tulpn | grep 8001
 
-**`docker-compose.yml`**
-```yaml
-version: '3.8'
-
-services:
-  daphne-mcp:
-    build: .
-    command: python -m src.main
-    ports:
-      - "8000:8000"
-    env_file:
-      - .env
-    volumes:
-      - ./daphne.db:/app/daphne.db
-    restart: unless-stopped
-
-  daphne-webhooks:
-    build: .
-    command: python -m src.webhooks
-    ports:
-      - "8080:8080"
-    env_file:
-      - .env
-    volumes:
-      - ./daphne.db:/app/daphne.db
-    restart: unless-stopped
+# Kill the process if needed
+sudo kill <PID>
 ```
 
-But LXC + systemd is more native to Proxmox and gives better visibility.
+## Uninstalling
+
+```bash
+sudo ./scripts/uninstall-service.sh
+```
+
+This will:
+1. Stop and disable services
+2. Remove systemd service files
+3. Optionally remove `/opt/daphne` and the service user
+
+Neo4j and its data are not touched.
+
+## Proxmox LXC Notes
+
+If deploying to a Proxmox LXC container:
+
+1. Use Ubuntu 22.04 or Debian 12 template
+2. Allocate at least 2GB RAM (Neo4j is memory-hungry)
+3. Neo4j may need nesting enabled for some operations:
+   ```bash
+   # On Proxmox host
+   pct set <vmid> -features nesting=1
+   ```
+4. Consider running Neo4j on a separate LXC or on the Proxmox host
+
+## Docker Alternative
+
+See `scripts/docker-compose.yml` for a containerized deployment option (includes Neo4j).
