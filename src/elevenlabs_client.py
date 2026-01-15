@@ -104,6 +104,7 @@ class ElevenLabsClient:
 
         return {
             "user_id": user_id,
+            "last_exchange": "Voice call - conversation is continuous.",
             "recent_conversations": recent_conversations,
             "pending_reminder_count": reminder_count,
             "user_lists": ", ".join(list_names) if list_names else "None yet.",

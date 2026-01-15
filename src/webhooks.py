@@ -13,6 +13,7 @@ These webhooks are configured in:
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from elevenlabs import AsyncElevenLabs, ElevenLabs
@@ -326,12 +327,43 @@ class NoOpAudioInterface(AsyncAudioInterface):
         pass
 
 
-async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
+# In-memory cache for last exchanges per user (for conversation continuity)
+# Format: {phone_number: {"user": "message", "agent": "response", "timestamp": datetime}}
+_last_exchanges: dict[str, dict[str, Any]] = {}
+LAST_EXCHANGE_TTL_SECONDS = 300  # 5 minutes
+
+
+def get_last_exchange(phone_number: str) -> str | None:
+    """Get the last exchange for a user if recent enough."""
+    exchange = _last_exchanges.get(phone_number)
+    if not exchange:
+        return None
+
+    # Check if expired
+    age = (datetime.now(UTC) - exchange["timestamp"]).total_seconds()
+    if age > LAST_EXCHANGE_TTL_SECONDS:
+        del _last_exchanges[phone_number]
+        return None
+
+    return f"Agent: {exchange['agent']}\nUser: {exchange['user']}"
+
+
+def store_last_exchange(phone_number: str, user_message: str, agent_response: str):
+    """Store the last exchange for conversation continuity."""
+    _last_exchanges[phone_number] = {
+        "user": user_message,
+        "agent": agent_response,
+        "timestamp": datetime.now(UTC),
+    }
+
+
+async def build_user_context_for_sms(phone_number: str, current_message: str = "") -> dict[str, Any]:
     """
     Build context data for an SMS user.
     
     Args:
         phone_number: The user's phone number (E.164 format)
+        current_message: The current message being processed
         
     Returns:
         Dictionary of dynamic variables for the conversation
@@ -343,7 +375,19 @@ async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     if not user.get("phone_number"):
         await update_user(phone_number, phone_number=phone_number)
 
-    # Get last 5 conversations
+    # Check for last exchange (for conversation continuity)
+    last_exchange = get_last_exchange(phone_number)
+    if last_exchange and current_message:
+        # Format as immediate context
+        immediate_context = f"""LAST EXCHANGE (this is a continuation - the user is responding to your previous message):
+{last_exchange}
+
+Current message: {current_message}
+Treat this as a direct response to your previous question."""
+    else:
+        immediate_context = "No recent exchange - this is a new conversation."
+
+    # Get last 5 conversations (historical context)
     recent_contexts = await get_recent_conversation_context(phone_number, limit=5)
     recent_conversations = "None yet."
     if recent_contexts:
@@ -361,6 +405,7 @@ async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
 
     return {
         "user_id": phone_number,
+        "last_exchange": immediate_context,
         "recent_conversations": recent_conversations,
         "pending_reminder_count": reminder_count,
         "user_lists": ", ".join(user_lists[:5]) if user_lists else "None yet.",
@@ -390,9 +435,9 @@ async def process_sms_with_elevenlabs(
         logger.error("ElevenLabs API key or Agent ID not configured")
         return "Sorry, I'm not configured properly. Please try again later."
 
-    # Build user context
+    # Build user context (including last exchange for continuity)
     try:
-        dynamic_vars = await build_user_context_for_sms(phone_number)
+        dynamic_vars = await build_user_context_for_sms(phone_number, current_message=message)
         logger.debug(f"Built context for {phone_number}: {dynamic_vars}")
     except Exception as e:
         logger.error(f"Failed to build user context for {phone_number}: {e}", exc_info=True)
@@ -663,6 +708,9 @@ async def handle_twilio_sms(
         # Process through ElevenLabs
         response = await process_sms_with_elevenlabs(phone_number, message_text)
 
+        # Store exchange for conversation continuity
+        store_last_exchange(phone_number, message_text, response)
+
         logger.info(f"Responding to {phone_number}: {response[:50]}...")
 
         return format_twilio_response(response)
@@ -797,12 +845,12 @@ async def admin_dashboard(request: Request, token: str | None = None):
     # Query Neo4j for dashboard data
     async with await get_session() as session:
         # Get users
-        users_result = await session.run("MATCH (u:User) RETURN u {.*, id: id(u)} as user")
+        users_result = await session.run("MATCH (u:User) RETURN u {.*} as user")
         users = [r["user"] async for r in users_result]
 
         # Get entities (limit to recent 50)
         entities_result = await session.run(
-            "MATCH (e:Entity) RETURN e {.*, id: id(e)} as entity ORDER BY e.created_at DESC LIMIT 50"
+            "MATCH (e:Entity) RETURN e {.*} as entity ORDER BY e.created_at DESC LIMIT 50"
         )
         entities = [r["entity"] async for r in entities_result]
 

@@ -104,7 +104,7 @@ async def get_or_create_user(external_id: str) -> dict[str, Any]:
             """
             MERGE (u:User {external_id: $external_id})
             ON CREATE SET u.created_at = datetime()
-            RETURN u {.*, id: id(u)} as user
+            RETURN u {.*} as user
             """,
             external_id=external_id,
         )
@@ -121,7 +121,7 @@ async def update_user(external_id: str, **properties) -> dict[str, Any]:
             f"""
             MATCH (u:User {{external_id: $external_id}})
             SET {set_clause}
-            RETURN u {{.*, id: id(u)}} as user
+            RETURN u {{.*}} as user
             """,
             external_id=external_id,
             **properties,
