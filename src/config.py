@@ -15,10 +15,22 @@ class Settings(BaseSettings):
         default="", description="ElevenLabs webhook HMAC secret for signature verification"
     )
 
-    # Database
-    database_url: str = Field(
-        default="sqlite+aiosqlite:///./daphne.db",
-        description="SQLAlchemy database URL",
+    # Neo4j Graph Database
+    neo4j_uri: str = Field(
+        default="bolt://localhost:7687",
+        description="Neo4j connection URI",
+    )
+    neo4j_username: str = Field(
+        default="neo4j",
+        description="Neo4j username",
+    )
+    neo4j_password: str = Field(
+        default="password",
+        description="Neo4j password",
+    )
+    neo4j_database: str = Field(
+        default="neo4j",
+        description="Neo4j database name",
     )
 
     # Server

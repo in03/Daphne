@@ -26,22 +26,16 @@ from elevenlabs.errors import BadRequestError
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import select
 
 from .config import settings
 from .database import (
-    ConversationContext,
-    List,
-    ListItem,
-    Note,
-    Reminder,
-    User,
-    get_all_user_lists,
+    get_all_relationship_types,
     get_or_create_user,
     get_pending_reminders,
     get_recent_conversation_context,
     get_session,
     save_conversation_context,
+    update_user,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,16 +252,14 @@ async def handle_transcription_webhook(event: dict[str, Any]) -> None:
         logger.info(f"No transcript content for conversation {data.conversation_id}")
         return
 
-    # Save to database
-    async with await get_session() as session:
-        user = await get_or_create_user(session, user_id)
-        await save_conversation_context(
-            session,
-            user.id,
-            summary=transcript_text,
-            conversation_id=data.conversation_id,
-        )
-        logger.info(f"Saved transcript for user {user_id}, conversation {data.conversation_id}")
+    # Save to database (Neo4j)
+    await get_or_create_user(user_id)
+    await save_conversation_context(
+        user_id,
+        summary=transcript_text,
+        conversation_id=data.conversation_id,
+    )
+    logger.info(f"Saved transcript for user {user_id}, conversation {data.conversation_id}")
 
 
 async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
@@ -302,9 +294,6 @@ async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
                 f"Twilio failure details: CallSid={body.get('CallSid')}, "
                 f"CallStatus={body.get('CallStatus')}"
             )
-
-    # TODO: Could notify the scheduler to retry or trigger SMS fallback
-    # For now, the scheduler handles retries on its own interval
 
 
 # =========================================================================
@@ -347,42 +336,35 @@ async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     Returns:
         Dictionary of dynamic variables for the conversation
     """
-    async with await get_session() as session:
-        # Use phone number as user_id
-        user = await get_or_create_user(session, phone_number)
+    # Get or create user
+    user = await get_or_create_user(phone_number)
 
-        # Update user's phone number if not set
-        if not user.phone_number:
-            user.phone_number = phone_number
-            await session.commit()
+    # Update user's phone number if not set
+    if not user.get("phone_number"):
+        await update_user(phone_number, phone_number=phone_number)
 
-        # Get last 5 conversations
-        recent_contexts = await get_recent_conversation_context(session, user.id, limit=5)
-        recent_conversations = "None yet."
-        if recent_contexts:
-            convos = []
-            for i, ctx in enumerate(recent_contexts, 1):
-                convos.append(f"{i}. {ctx.summary}")
-            recent_conversations = "\n".join(convos)
+    # Get last 5 conversations
+    recent_contexts = await get_recent_conversation_context(phone_number, limit=5)
+    recent_conversations = "None yet."
+    if recent_contexts:
+        convos = []
+        for i, ctx in enumerate(recent_contexts, 1):
+            convos.append(f"{i}. {ctx.get('summary', '')}")
+        recent_conversations = "\n".join(convos)
 
-        # Get pending reminders count
-        pending_reminders = await get_pending_reminders(session, user.id)
-        reminder_count = len(pending_reminders)
+    # Get pending reminders count
+    pending_reminders = await get_pending_reminders(phone_number)
+    reminder_count = len(pending_reminders)
 
-        # Get list names
-        user_lists = await get_all_user_lists(session, user.id)
-        list_names = [lst.name for lst in user_lists[:5]]
+    # Get relationship types (the user's "lists")
+    user_lists = await get_all_relationship_types(phone_number)
 
-        # Note: current_time is provided by ElevenLabs as system__time, no need to include it
-        # user_id is ALSO in ConversationInitiationData for routing, but the agent needs it
-        # in dynamic_variables to pass to MCP tools like set_reminder
-
-        return {
-            "user_id": phone_number,
-            "recent_conversations": recent_conversations,
-            "pending_reminder_count": reminder_count,
-            "user_lists": ", ".join(list_names) if list_names else "None yet.",
-        }
+    return {
+        "user_id": phone_number,
+        "recent_conversations": recent_conversations,
+        "pending_reminder_count": reminder_count,
+        "user_lists": ", ".join(user_lists[:5]) if user_lists else "None yet.",
+    }
 
 
 async def process_sms_with_elevenlabs(
@@ -614,9 +596,6 @@ async def process_sms_with_elevenlabs(
             logger.warning(f"No response text collected for {phone_number}")
             response_text = "I didn't have anything to say. How can I help you?"
 
-        # No need to wait - tools are tracked and we wait for completion before marking response complete
-        # The agent will timeout naturally if needed
-
         return response_text
 
     except Exception as e:
@@ -625,7 +604,7 @@ async def process_sms_with_elevenlabs(
         logger.error(f"Full traceback: {traceback.format_exc()}")
         return f"Sorry, something went wrong: {str(e)[:100]}. Please try again."
     finally:
-        # Clean up - no need to wait, tools are tracked and conversation will timeout naturally
+        # Clean up
         if conversation:
             try:
                 logger.debug(f"Ending conversation session for {phone_number}")
@@ -717,7 +696,7 @@ async def handle_twilio_status(
 
 
 # =========================================================================
-# ADMIN DASHBOARD
+# ADMIN DASHBOARD (Graph-based view)
 # =========================================================================
 
 def check_admin_token(request: Request, token: str | None) -> bool:
@@ -786,91 +765,9 @@ async def admin_login():
     return HTMLResponse(content=html)
 
 
-@app.delete("/admin/api/{table}/{item_id}")
-async def admin_delete_item(request: Request, table: str, item_id: int, token: str | None = None):
-    """Delete an item from a table."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    valid_tables = {
-        "users": User,
-        "lists": List,
-        "items": ListItem,
-        "reminders": Reminder,
-        "notes": Note,
-        "conversations": ConversationContext,
-    }
-
-    if table not in valid_tables:
-        raise HTTPException(status_code=400, detail="Invalid table")
-
-    model = valid_tables[table]
-
-    async with await get_session() as session:
-        result = await session.execute(select(model).where(model.id == item_id))
-        item = result.scalar_one_or_none()
-        if not item:
-            raise HTTPException(status_code=404, detail="Item not found")
-        await session.delete(item)
-        await session.commit()
-
-    return Response(status_code=200, content="")
-
-
-@app.post("/admin/api/reminders/{item_id}")
-async def admin_update_reminder(
-    request: Request,
-    item_id: int,
-    status: str = Form(None),
-    retry_count: int = Form(None),
-    token: str | None = None,
-):
-    """Update a reminder's status or retry count."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    async with await get_session() as session:
-        result = await session.execute(select(Reminder).where(Reminder.id == item_id))
-        reminder = result.scalar_one_or_none()
-        if not reminder:
-            raise HTTPException(status_code=404, detail="Reminder not found")
-
-        if status is not None:
-            reminder.status = status
-        if retry_count is not None:
-            reminder.retry_count = retry_count
-        await session.commit()
-
-    return Response(status_code=200, content="Updated")
-
-
-@app.post("/admin/api/users/{item_id}")
-async def admin_update_user(
-    request: Request,
-    item_id: int,
-    phone_number: str = Form(None),
-    token: str | None = None,
-):
-    """Update a user's phone number."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    async with await get_session() as session:
-        result = await session.execute(select(User).where(User.id == item_id))
-        user = result.scalar_one_or_none()
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-
-        if phone_number is not None:
-            user.phone_number = phone_number if phone_number else None
-        await session.commit()
-
-    return Response(status_code=200, content="Updated")
-
-
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_dashboard(request: Request, token: str | None = None):
-    """Admin dashboard with CRUD functionality using htmx."""
+    """Admin dashboard showing the knowledge graph."""
     if not check_admin_token(request, token):
         # Return page that checks localStorage and redirects
         html = """<!DOCTYPE html>
@@ -897,117 +794,137 @@ async def admin_dashboard(request: Request, token: str | None = None):
 </html>"""
         return HTMLResponse(content=html)
 
+    # Query Neo4j for dashboard data
     async with await get_session() as session:
-        users = (await session.execute(select(User))).scalars().all()
-        lists = (await session.execute(select(List))).scalars().all()
-        items = (await session.execute(select(ListItem))).scalars().all()
-        reminders = (await session.execute(select(Reminder))).scalars().all()
-        notes = (await session.execute(select(Note).limit(50))).scalars().all()
-        convos = (await session.execute(select(ConversationContext).limit(20))).scalars().all()
+        # Get users
+        users_result = await session.run("MATCH (u:User) RETURN u {.*, id: id(u)} as user")
+        users = [r["user"] async for r in users_result]
+
+        # Get entities (limit to recent 50)
+        entities_result = await session.run(
+            "MATCH (e:Entity) RETURN e {.*, id: id(e)} as entity ORDER BY e.created_at DESC LIMIT 50"
+        )
+        entities = [r["entity"] async for r in entities_result]
+
+        # Get relationships (user -> entity)
+        rels_result = await session.run(
+            """
+            MATCH (u:User)-[r]->(e:Entity) 
+            RETURN u.external_id as user, type(r) as relationship, e.name as entity, 
+                   properties(r) as properties
+            ORDER BY r.added_at DESC LIMIT 100
+            """
+        )
+        relationships = [dict(r) async for r in rels_result]
+
+        # Get reminders
+        reminders_result = await session.run(
+            """
+            MATCH (u:User)-[:HAS_REMINDER]->(r:Reminder)
+            RETURN u.external_id as user, r {.*, id: r.id} as reminder
+            ORDER BY r.scheduled_at DESC LIMIT 50
+            """
+        )
+        reminders = [dict(r) async for r in reminders_result]
+
+        # Get notes
+        notes_result = await session.run(
+            """
+            MATCH (u:User)-[:NOTED]->(n:Note)
+            OPTIONAL MATCH (n)-[:ABOUT]->(e:Entity)
+            RETURN u.external_id as user, n {.*, id: n.id} as note, collect(e.name) as related
+            ORDER BY n.created_at DESC LIMIT 50
+            """
+        )
+        notes = [dict(r) async for r in notes_result]
+
+        # Get conversation contexts
+        contexts_result = await session.run(
+            """
+            MATCH (u:User)-[:HAS_CONTEXT]->(c:ConversationContext)
+            RETURN u.external_id as user, c {.*, id: c.id} as context
+            ORDER BY c.created_at DESC LIMIT 20
+            """
+        )
+        contexts = [dict(r) async for r in contexts_result]
 
     def truncate(s: str, n: int = 80) -> str:
-        return (s[:n] + "...") if s and len(s) > n else (s or "")
+        if s is None:
+            return "-"
+        return (s[:n] + "...") if len(s) > n else s
 
-    def delete_btn(table_name: str, item_id: int) -> str:
-        return f'''<button class="btn-delete" 
-            hx-delete="/admin/api/{table_name}/{item_id}" 
-            hx-confirm="Delete this item?" 
-            hx-target="closest tr" 
-            hx-swap="delete">×</button>'''
+    def format_props(props: dict) -> str:
+        if not props:
+            return "-"
+        parts = []
+        for k, v in props.items():
+            if k in ("added_at", "completed_at") and v:
+                parts.append(f"{k}: {str(v)[:10]}")
+            elif v is not None:
+                parts.append(f"{k}: {truncate(str(v), 20)}")
+        return ", ".join(parts) if parts else "-"
 
-    # Users table with edit capability for phone number
+    # Build tables
     users_rows = ""
     for u in users:
-        users_rows += f'''<tr id="user-{u.id}">
-            <td>{u.id}</td>
-            <td>{u.external_id}</td>
-            <td>
-                <form hx-post="/admin/api/users/{u.id}" hx-swap="none" hx-on::after-request="this.classList.add('saved')">
-                    <input type="text" name="phone_number" value="{u.phone_number or ''}" 
-                           placeholder="+1234567890" class="inline-edit">
-                </form>
-            </td>
-            <td>{u.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("users", u.id)}</td>
+        users_rows += f'''<tr>
+            <td>{u.get("external_id", "-")}</td>
+            <td>{u.get("phone_number") or "-"}</td>
+            <td>{str(u.get("created_at", "-"))[:19]}</td>
         </tr>'''
 
-    # Lists table
-    lists_rows = ""
-    for lst in lists:
-        lists_rows += f'''<tr id="list-{lst.id}">
-            <td>{lst.id}</td>
-            <td>{lst.user_id}</td>
-            <td>{lst.name}</td>
-            <td>{lst.list_type or "-"}</td>
-            <td>{lst.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("lists", lst.id)}</td>
+    entities_rows = ""
+    for e in entities:
+        entities_rows += f'''<tr>
+            <td>{e.get("name", "-")}</td>
+            <td>{e.get("type") or "-"}</td>
+            <td>{str(e.get("created_at", "-"))[:19]}</td>
         </tr>'''
 
-    # Items table
-    items_rows = ""
-    for i in items:
-        items_rows += f'''<tr id="item-{i.id}">
-            <td>{i.id}</td>
-            <td>{i.list_id}</td>
-            <td>{truncate(i.content)}</td>
-            <td>{i.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("items", i.id)}</td>
+    rels_rows = ""
+    for r in relationships:
+        rels_rows += f'''<tr>
+            <td>{truncate(r.get("user", "-"), 20)}</td>
+            <td><span class="rel-type">{r.get("relationship", "-")}</span></td>
+            <td>{r.get("entity", "-")}</td>
+            <td>{format_props(r.get("properties", {}))}</td>
         </tr>'''
 
-    # Reminders table with editable status
     reminders_rows = ""
-    status_options = ["pending", "sent", "failed", "cancelled"]
     for r in reminders:
-        status_select = "".join(
-            f'<option value="{s}" {"selected" if r.status == s else ""}>{s}</option>'
-            for s in status_options
-        )
-        reminders_rows += f'''<tr id="reminder-{r.id}">
-            <td>{r.id}</td>
-            <td>{r.user_id}</td>
-            <td title="{r.content}">{truncate(r.content)}</td>
-            <td>{r.scheduled_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>
-                <form hx-post="/admin/api/reminders/{r.id}" hx-swap="none">
-                    <select name="status" class="inline-select" onchange="this.form.requestSubmit()">
-                        {status_select}
-                    </select>
-                </form>
-            </td>
-            <td>{r.retry_count}</td>
-            <td>{delete_btn("reminders", r.id)}</td>
+        rem = r.get("reminder", {})
+        reminders_rows += f'''<tr>
+            <td>{truncate(r.get("user", "-"), 20)}</td>
+            <td>{truncate(rem.get("content", "-"))}</td>
+            <td>{str(rem.get("scheduled_at", "-"))[:16]}</td>
+            <td><span class="status-{rem.get('status', 'pending')}">{rem.get("status", "-")}</span></td>
         </tr>'''
 
-    # Notes table
     notes_rows = ""
     for n in notes:
-        notes_rows += f'''<tr id="note-{n.id}">
-            <td>{n.id}</td>
-            <td>{n.user_id}</td>
-            <td title="{n.content}">{truncate(n.content)}</td>
-            <td>{n.tags or "-"}</td>
-            <td>{n.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("notes", n.id)}</td>
+        note = n.get("note", {})
+        related = [x for x in n.get("related", []) if x]
+        notes_rows += f'''<tr>
+            <td>{truncate(n.get("user", "-"), 20)}</td>
+            <td title="{note.get('content', '')}">{truncate(note.get("content", "-"))}</td>
+            <td>{", ".join(note.get("tags", [])) or "-"}</td>
+            <td>{", ".join(related) or "-"}</td>
         </tr>'''
 
-    # Conversations table
-    convos_rows = ""
-    for c in convos:
-        convos_rows += f'''<tr id="convo-{c.id}">
-            <td>{c.id}</td>
-            <td>{c.user_id}</td>
-            <td>{truncate(c.conversation_id or "-", 20)}</td>
-            <td title="{c.summary}">{truncate(c.summary)}</td>
-            <td>{c.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("conversations", c.id)}</td>
+    contexts_rows = ""
+    for c in contexts:
+        ctx = c.get("context", {})
+        contexts_rows += f'''<tr>
+            <td>{truncate(c.get("user", "-"), 20)}</td>
+            <td title="{ctx.get('summary', '')}">{truncate(ctx.get("summary", "-"))}</td>
+            <td>{str(ctx.get("created_at", "-"))[:16]}</td>
         </tr>'''
 
     html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>Daphne Admin</title>
+    <title>Daphne Admin - Knowledge Graph</title>
     <meta charset="utf-8">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/htmx/1.9.10/htmx.min.js" integrity="sha512-t2AIWzjl7CdnL4FWXlA8QOQZ4y4KSUGEHDHnPQBFYXpf/HaKkSNPSJRopq/XVDYCnlv/yQHZwfsTbPNDnjLNUg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
     <style>
         body {{ font-family: system-ui, sans-serif; margin: 2rem; background: #1a1a2e; color: #eee; }}
         h1 {{ color: #00d4ff; }}
@@ -1017,29 +934,23 @@ async def admin_dashboard(request: Request, token: str | None = None):
         th {{ background: #2a2a4e; }}
         tr:nth-child(even) {{ background: #222244; }}
         em {{ color: #888; }}
-        .btn-delete {{ 
-            background: #ff4757; color: white; border: none; border-radius: 4px; 
-            padding: 0.25rem 0.5rem; cursor: pointer; font-size: 1rem; 
+        .rel-type {{ 
+            background: #4a4a8e; padding: 0.2rem 0.5rem; border-radius: 4px; 
+            font-family: monospace; font-size: 0.9em;
         }}
-        .btn-delete:hover {{ background: #ff6b81; }}
-        .inline-edit {{ 
-            background: #2a2a4e; border: 1px solid #444; color: #eee; 
-            padding: 0.25rem; border-radius: 4px; width: 120px;
+        .status-pending {{ color: #ffa502; }}
+        .status-sent {{ color: #2ed573; }}
+        .status-failed {{ color: #ff4757; }}
+        .status-cancelled {{ color: #888; }}
+        .graph-hint {{
+            background: #2a2a4e; padding: 1rem; border-radius: 8px; margin: 1rem 0;
+            border-left: 4px solid #00d4ff;
         }}
-        .inline-edit:focus {{ border-color: #00d4ff; outline: none; }}
-        .inline-select {{
-            background: #2a2a4e; border: 1px solid #444; color: #eee;
-            padding: 0.25rem; border-radius: 4px;
-        }}
-        form {{ margin: 0; }}
-        form.saved .inline-edit {{ border-color: #2ed573; }}
-        .htmx-request {{ opacity: 0.5; }}
-        tr.htmx-swapping {{ opacity: 0; transition: opacity 0.2s; }}
     </style>
 </head>
 <body>
     <div style="display: flex; justify-content: space-between; align-items: center;">
-        <h1>🌸 Daphne Admin</h1>
+        <h1>🌸 Daphne Admin - Knowledge Graph</h1>
         <div>
             <button onclick="location.reload();" 
                     style="padding: 0.5rem 1rem; background: #00d4ff; border: none; border-radius: 4px; color: #000; cursor: pointer; margin-right: 0.5rem;">
@@ -1052,65 +963,46 @@ async def admin_dashboard(request: Request, token: str | None = None):
         </div>
     </div>
     
+    <div class="graph-hint">
+        <strong>Graph Model:</strong> Users connect to Entities via typed relationships (WATCH, BUY, READ, etc.).
+        Properties on relationships track state (added_at, completed_at). No predefined lists - relationships ARE lists.
+    </div>
+    
     <h2>Users ({len(users)})</h2>
     <table>
-        <tr><th>ID</th><th>External ID</th><th>Phone</th><th>Created</th><th></th></tr>
-        {users_rows if users_rows else '<tr><td colspan="5"><em>No data</em></td></tr>'}
+        <tr><th>External ID</th><th>Phone</th><th>Created</th></tr>
+        {users_rows if users_rows else '<tr><td colspan="3"><em>No users yet</em></td></tr>'}
     </table>
     
-    <h2>Lists ({len(lists)})</h2>
+    <h2>Entities ({len(entities)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Name</th><th>Type</th><th>Created</th><th></th></tr>
-        {lists_rows if lists_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>Name</th><th>Type</th><th>Created</th></tr>
+        {entities_rows if entities_rows else '<tr><td colspan="3"><em>No entities yet</em></td></tr>'}
     </table>
     
-    <h2>List Items ({len(items)})</h2>
+    <h2>Relationships ({len(relationships)})</h2>
     <table>
-        <tr><th>ID</th><th>List ID</th><th>Content</th><th>Created</th><th></th></tr>
-        {items_rows if items_rows else '<tr><td colspan="5"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Relationship</th><th>Entity</th><th>Properties</th></tr>
+        {rels_rows if rels_rows else '<tr><td colspan="4"><em>No relationships yet</em></td></tr>'}
     </table>
     
     <h2>Reminders ({len(reminders)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Content</th><th>Scheduled</th><th>Status</th><th>Retries</th><th></th></tr>
-        {reminders_rows if reminders_rows else '<tr><td colspan="7"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Content</th><th>Scheduled</th><th>Status</th></tr>
+        {reminders_rows if reminders_rows else '<tr><td colspan="4"><em>No reminders yet</em></td></tr>'}
     </table>
     
     <h2>Notes ({len(notes)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Content</th><th>Tags</th><th>Created</th><th></th></tr>
-        {notes_rows if notes_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Content</th><th>Tags</th><th>Related To</th></tr>
+        {notes_rows if notes_rows else '<tr><td colspan="4"><em>No notes yet</em></td></tr>'}
     </table>
     
-    <h2>Conversations ({len(convos)})</h2>
+    <h2>Conversation Contexts ({len(contexts)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Conv ID</th><th>Summary</th><th>Created</th><th></th></tr>
-        {convos_rows if convos_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Summary</th><th>Created</th></tr>
+        {contexts_rows if contexts_rows else '<tr><td colspan="3"><em>No contexts yet</em></td></tr>'}
     </table>
-    
-    <script>
-        // Add auth token to all htmx requests
-        document.body.addEventListener('htmx:configRequest', function(evt) {{
-            const token = localStorage.getItem('daphne_admin_token');
-            if (token) {{
-                evt.detail.headers['Authorization'] = 'Bearer ' + token;
-            }}
-            console.log('htmx request:', evt.detail.path, evt.detail.verb);
-        }});
-        
-        // Log errors
-        document.body.addEventListener('htmx:responseError', function(evt) {{
-            console.error('htmx error:', evt.detail.xhr.status, evt.detail.xhr.responseText);
-            alert('Error: ' + (evt.detail.xhr.responseText || 'Request failed'));
-        }});
-        
-        // Log successful deletes
-        document.body.addEventListener('htmx:afterSwap', function(evt) {{
-            if (evt.detail.requestConfig.verb === 'delete') {{
-                console.log('Deleted successfully');
-            }}
-        }});
-    </script>
 </body>
 </html>"""
 

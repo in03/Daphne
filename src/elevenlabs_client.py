@@ -17,11 +17,10 @@ from elevenlabs import AsyncElevenLabs, OutboundCallRecipient
 
 from .config import settings
 from .database import (
-    get_all_user_lists,
+    get_all_relationship_types,
     get_or_create_user,
     get_pending_reminders,
     get_recent_conversation_context,
-    get_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,40 +74,40 @@ class ElevenLabsClient:
         Returns:
             Dictionary of context data suitable for dynamic_variables
         """
-        async with await get_session() as session:
-            user = await get_or_create_user(session, user_id)
+        # Ensure user exists
+        await get_or_create_user(user_id)
 
-            # Get last 5 conversations verbatim (short convos, so this is fine)
-            recent_contexts = await get_recent_conversation_context(session, user.id, limit=5)
-            recent_conversations = ""
-            if recent_contexts:
-                # Format as simple numbered list of recent exchanges
-                convos = []
-                for i, ctx in enumerate(recent_contexts, 1):
-                    # Each context.summary contains the conversation transcript
-                    convos.append(f"{i}. {ctx.summary}")
-                recent_conversations = "\n".join(convos)
-            else:
-                recent_conversations = "None yet."
+        # Get last 5 conversations verbatim (short convos, so this is fine)
+        recent_contexts = await get_recent_conversation_context(user_id, limit=5)
+        recent_conversations = ""
+        if recent_contexts:
+            # Format as simple numbered list of recent exchanges
+            convos = []
+            for i, ctx in enumerate(recent_contexts, 1):
+                # Each context.summary contains the conversation transcript
+                convos.append(f"{i}. {ctx.get('summary', '')}")
+            recent_conversations = "\n".join(convos)
+        else:
+            recent_conversations = "None yet."
 
-            # Get pending reminders count
-            pending_reminders = await get_pending_reminders(session, user.id)
-            reminder_count = len(pending_reminders)
+        # Get pending reminders count
+        pending_reminders = await get_pending_reminders(user_id)
+        reminder_count = len(pending_reminders)
 
-            # Get list names for awareness
-            user_lists = await get_all_user_lists(session, user.id)
-            list_names = [lst.name for lst in user_lists[:5]]  # Top 5 lists
+        # Get relationship types (the user's "lists")
+        user_lists = await get_all_relationship_types(user_id)
+        list_names = user_lists[:5]  # Top 5 lists
 
-            # Note: current_time is provided by ElevenLabs as system__time, no need to include it
-            # user_id is ALSO in ConversationInitiationData for routing, but the agent needs it
-            # in dynamic_variables to pass to MCP tools like set_reminder
+        # Note: current_time is provided by ElevenLabs as system__time, no need to include it
+        # user_id is ALSO in ConversationInitiationData for routing, but the agent needs it
+        # in dynamic_variables to pass to MCP tools like set_reminder
 
-            return {
-                "user_id": user_id,
-                "recent_conversations": recent_conversations,
-                "pending_reminder_count": reminder_count,
-                "user_lists": ", ".join(list_names) if list_names else "None yet.",
-            }
+        return {
+            "user_id": user_id,
+            "recent_conversations": recent_conversations,
+            "pending_reminder_count": reminder_count,
+            "user_lists": ", ".join(list_names) if list_names else "None yet.",
+        }
 
     def build_conversation_initiation_data(
         self,

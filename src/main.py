@@ -11,12 +11,11 @@ import asyncio
 import logging
 import signal
 import sys
-from contextlib import asynccontextmanager
 
-from .database import init_db
-from .scheduler import start_scheduler, get_scheduler
-from .elevenlabs_client import create_elevenlabs_client
 from .config import settings
+from .database import close_driver, init_db
+from .elevenlabs_client import create_elevenlabs_client
+from .scheduler import start_scheduler
 
 # Configure logging
 logging.basicConfig(
@@ -37,7 +36,6 @@ async def run_mcp_server(reload: bool = True):
 
     if reload:
         # Use uvicorn directly with reload for development
-        import uvicorn
         from uvicorn import Config, Server
 
         # FastMCP exposes http_app() which returns a FastAPI/Starlette app
@@ -126,12 +124,15 @@ async def main(reload: bool = True):
         except asyncio.CancelledError:
             pass
 
+        # Close Neo4j driver
+        await close_driver()
         logger.info("Daphne shutdown complete")
 
 
 def cli():
     """CLI entry point."""
     import os
+
     # Reload enabled by default for development (disable with DAPHNE_NO_RELOAD=1)
     reload = os.getenv("DAPHNE_NO_RELOAD", "").lower() not in ("1", "true", "yes")
     asyncio.run(main(reload=reload))
