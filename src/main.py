@@ -26,17 +26,38 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-async def run_mcp_server():
-    """Run the FastMCP server in HTTP mode for remote access."""
+async def run_mcp_server(reload: bool = True):
+    """
+    Run the FastMCP server in HTTP mode for remote access.
+
+    Args:
+        reload: Enable auto-reload on file changes (uses uvicorn directly)
+    """
     from .server import mcp
 
-    # Run in streamable-http mode for ElevenLabs to connect remotely
-    # ElevenLabs supports: "sse" and "streamable-http"
-    await mcp.run_http_async(
-        host=settings.mcp_server_host,
-        port=settings.mcp_server_port,
-        transport="streamable-http",  # ElevenLabs compatible
-    )
+    if reload:
+        # Use uvicorn directly with reload for development
+        import uvicorn
+        from uvicorn import Config, Server
+
+        # FastMCP exposes http_app() which returns a FastAPI/Starlette app
+        config = Config(
+            mcp.http_app(),
+            host=settings.mcp_server_host,
+            port=settings.mcp_server_port,
+            reload=reload,
+            log_level="info",
+        )
+        server = Server(config)
+        await server.serve()
+    else:
+        # Run in streamable-http mode for ElevenLabs to connect remotely
+        # ElevenLabs supports: "sse" and "streamable-http"
+        await mcp.run_http_async(
+            host=settings.mcp_server_host,
+            port=settings.mcp_server_port,
+            transport="streamable-http",  # ElevenLabs compatible
+        )
 
 
 async def run_scheduler():
@@ -63,9 +84,12 @@ async def run_scheduler():
             await elevenlabs_client.close()
 
 
-async def main():
+async def main(reload: bool = True):
     """
     Main entry point - initializes and runs all components.
+
+    Args:
+        reload: Enable auto-reload on file changes (for development, default: True)
     """
     logger.info("Starting Daphne...")
 
@@ -107,7 +131,10 @@ async def main():
 
 def cli():
     """CLI entry point."""
-    asyncio.run(main())
+    import os
+    # Reload enabled by default for development (disable with DAPHNE_NO_RELOAD=1)
+    reload = os.getenv("DAPHNE_NO_RELOAD", "").lower() not in ("1", "true", "yes")
+    asyncio.run(main(reload=reload))
 
 
 if __name__ == "__main__":

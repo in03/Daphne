@@ -20,6 +20,7 @@ from .database import (
     get_session,
     get_due_reminders,
     update_reminder_status,
+    increment_reminder_retry,
     ReminderStatus,
     Reminder,
     User,
@@ -98,18 +99,10 @@ class ReminderScheduler:
         logger.info(f"Dispatching reminder {reminder.id}: {reminder.content[:50]}...")
 
         # Load the user to get contact info
-        user = await session.get(reminder.user.__class__, reminder.user_id)
+        user = await session.get(User, reminder.user_id)
 
         try:
-            # Attempt ElevenLabs outbound call
-            if self.elevenlabs_client:
-                success = await self._send_via_elevenlabs(reminder, user)
-                if success:
-                    await update_reminder_status(session, reminder.id, ReminderStatus.SENT)
-                    logger.info(f"Reminder {reminder.id} sent via ElevenLabs")
-                    return
-
-            # Fallback to SMS if ElevenLabs fails or isn't configured
+            # Try SMS first (preferred method)
             if self.sms_client and user.phone_number:
                 success = await self._send_via_sms(reminder, user)
                 if success:
@@ -117,20 +110,32 @@ class ReminderScheduler:
                     logger.info(f"Reminder {reminder.id} sent via SMS")
                     return
 
+            # Fallback to ElevenLabs outbound call
+            if self.elevenlabs_client and user.phone_number:
+                success = await self._send_via_elevenlabs(reminder, user)
+                if success:
+                    await update_reminder_status(session, reminder.id, ReminderStatus.SENT)
+                    logger.info(f"Reminder {reminder.id} sent via ElevenLabs")
+                    return
+
+            # If we got here, delivery failed - increment retry count
+            new_count = await increment_reminder_retry(session, reminder.id)
+
             # Check retry limit
-            if reminder.retry_count >= settings.reminder_retry_attempts:
+            if new_count >= settings.reminder_retry_attempts:
                 await update_reminder_status(
                     session,
                     reminder.id,
                     ReminderStatus.FAILED,
                     error_message="Max retries exceeded",
+                    increment_retry=False,  # Already incremented above
                 )
                 logger.error(f"Reminder {reminder.id} failed after max retries")
             else:
                 # Will retry on next check
                 logger.warning(
                     f"Reminder {reminder.id} failed, will retry "
-                    f"({reminder.retry_count + 1}/{settings.reminder_retry_attempts})"
+                    f"({new_count}/{settings.reminder_retry_attempts})"
                 )
 
         except Exception as e:

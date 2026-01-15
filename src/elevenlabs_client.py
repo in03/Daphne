@@ -9,19 +9,19 @@ Uses the official ElevenLabs SDK for:
 Transcript storage is handled via post-call webhooks (see webhooks.py).
 """
 
-from datetime import datetime, timezone
-from typing import Optional, Any
 import logging
+from datetime import datetime
+from typing import Any
 
 from elevenlabs import AsyncElevenLabs, OutboundCallRecipient
 
 from .config import settings
 from .database import (
-    get_session,
-    get_or_create_user,
-    get_recent_conversation_context,
-    get_pending_reminders,
     get_all_user_lists,
+    get_or_create_user,
+    get_pending_reminders,
+    get_recent_conversation_context,
+    get_session,
 )
 
 logger = logging.getLogger(__name__)
@@ -36,8 +36,8 @@ class ElevenLabsClient:
 
     def __init__(
         self,
-        api_key: Optional[str] = None,
-        agent_id: Optional[str] = None,
+        api_key: str | None = None,
+        agent_id: str | None = None,
     ):
         self.api_key = api_key or settings.elevenlabs_api_key
         self.agent_id = agent_id or settings.elevenlabs_agent_id
@@ -99,6 +99,10 @@ class ElevenLabsClient:
             user_lists = await get_all_user_lists(session, user.id)
             list_names = [lst.name for lst in user_lists[:5]]  # Top 5 lists
 
+            # Note: current_time is provided by ElevenLabs as system__time, no need to include it
+            # user_id is ALSO in ConversationInitiationData for routing, but the agent needs it
+            # in dynamic_variables to pass to MCP tools like set_reminder
+
             return {
                 "user_id": user_id,
                 "recent_conversations": recent_conversations,
@@ -109,8 +113,8 @@ class ElevenLabsClient:
     def build_conversation_initiation_data(
         self,
         dynamic_variables: dict[str, Any],
-        first_message: Optional[str] = None,
-        system_prompt_override: Optional[str] = None,
+        first_message: str | None = None,
+        system_prompt_override: str | None = None,
     ) -> dict[str, Any]:
         """
         Build the conversation_initiation_client_data structure.
@@ -153,8 +157,8 @@ class ElevenLabsClient:
         self,
         user_id: str,
         include_context: bool = True,
-        first_message: Optional[str] = None,
-        additional_variables: Optional[dict[str, Any]] = None,
+        first_message: str | None = None,
+        additional_variables: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Build conversation initiation data with optional context injection.
@@ -189,7 +193,7 @@ class ElevenLabsClient:
         user_id: str,
         phone_number: str,
         reminder_content: str,
-        user_name: Optional[str] = None,
+        user_name: str | None = None,
     ) -> Any:
         """
         Initiate an outbound call for a reminder using the ElevenLabs SDK.

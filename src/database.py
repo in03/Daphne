@@ -416,6 +416,7 @@ async def update_reminder_status(
     reminder_id: int,
     status: ReminderStatus,
     error_message: Optional[str] = None,
+    increment_retry: bool = True,
 ) -> None:
     """Update a reminder's status after send attempt."""
     result = await session.execute(
@@ -426,10 +427,29 @@ async def update_reminder_status(
     if reminder:
         reminder.status = status.value
         reminder.last_attempt_at = datetime.now(timezone.utc)
-        reminder.retry_count += 1
+        if increment_retry:
+            reminder.retry_count += 1
         if error_message:
             reminder.error_message = error_message
         await session.commit()
+
+
+async def increment_reminder_retry(
+    session: AsyncSession,
+    reminder_id: int,
+) -> int:
+    """Increment a reminder's retry count without changing status. Returns new count."""
+    result = await session.execute(
+        select(Reminder).where(Reminder.id == reminder_id)
+    )
+    reminder = result.scalar_one_or_none()
+
+    if reminder:
+        reminder.retry_count += 1
+        reminder.last_attempt_at = datetime.now(timezone.utc)
+        await session.commit()
+        return reminder.retry_count
+    return 0
 
 
 async def create_note(

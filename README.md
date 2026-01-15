@@ -400,6 +400,14 @@ uv run python -m src.main
 - Can scale independently
 - Easier to deploy behind reverse proxy
 
+## Deployment
+
+For production deployment, see [deployment guide](docs/deployment.md) which covers:
+- LXC container setup (Proxmox native)
+- Systemd services for reliability
+- Git-based deployment workflow
+- Logging and monitoring
+
 ## Future Enhancements
 
 - [x] ~~SMS interface via Twilio~~ Implemented!
