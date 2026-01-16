@@ -56,6 +56,7 @@ NEO4J_DATABASE=neo4j
 # MCP Server
 MCP_SERVER_HOST=0.0.0.0
 MCP_SERVER_PORT=8000
+MCP_AUTH_TOKEN=your_secret_token_here
 
 # Webhook Server
 WEBHOOK_HOST=0.0.0.0

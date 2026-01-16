@@ -1063,7 +1063,7 @@ async def health_check() -> dict[str, str]:
     return {"status": "healthy"}
 
 
-def run_webhook_server(host: str = "0.0.0.0", port: int = 8080, reload: bool = True):
+def run_webhook_server(host: str | None = None, port: int | None = None, reload: bool = True):
     """
     Run the webhook server.
 
@@ -1071,11 +1071,15 @@ def run_webhook_server(host: str = "0.0.0.0", port: int = 8080, reload: bool = T
     or behind a reverse proxy that routes to both.
 
     Args:
-        host: Host to bind to
-        port: Port to bind to
+        host: Host to bind to (defaults to settings.webhook_host)
+        port: Port to bind to (defaults to settings.webhook_port)
         reload: Enable auto-reload on file changes (default: True)
     """
     import uvicorn
+
+    # Use settings if not overridden
+    host = host or settings.webhook_host
+    port = port or settings.webhook_port
 
     # Uvicorn reload requires an import string, not the app object
     if reload:
