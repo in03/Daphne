@@ -5,7 +5,6 @@ set -e
 # Run as root: sudo ./install-service.sh
 
 INSTALL_DIR="/opt/daphne"
-SERVICE_USER="daphne"
 
 echo "=== Daphne Service Installer ==="
 echo ""
@@ -23,12 +22,6 @@ if ! command -v uv &> /dev/null; then
     export PATH="$HOME/.local/bin:$PATH"
 fi
 
-# Create service user if doesn't exist
-if ! id "$SERVICE_USER" &>/dev/null; then
-    echo "Creating service user: $SERVICE_USER"
-    useradd --system --no-create-home --shell /bin/false "$SERVICE_USER"
-fi
-
 # Create install directory
 echo "Setting up $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
@@ -40,6 +33,7 @@ PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 echo "Copying project files from $PROJECT_DIR..."
 cp -r "$PROJECT_DIR/src" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/pyproject.toml" "$INSTALL_DIR/"
+cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
 
 # Create .env if doesn't exist
@@ -77,14 +71,10 @@ EOF
     echo ""
 fi
 
-# Create virtual environment and install dependencies
-echo "Creating virtual environment..."
+# Sync dependencies with uv (creates .venv automatically)
+echo "Syncing dependencies with uv..."
 cd "$INSTALL_DIR"
-uv venv .venv
-uv pip install -e .
-
-# Set ownership
-chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
+uv sync
 
 # Install systemd services
 echo "Installing systemd services..."
