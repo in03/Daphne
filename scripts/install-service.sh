@@ -30,11 +30,23 @@ mkdir -p "$INSTALL_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
+# Backup existing .env if present
+if [[ -f "$INSTALL_DIR/.env" ]]; then
+    echo "Backing up existing .env..."
+    cp "$INSTALL_DIR/.env" "$INSTALL_DIR/.env.backup"
+fi
+
 echo "Copying project files from $PROJECT_DIR..."
 cp -r "$PROJECT_DIR/src" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/pyproject.toml" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
+
+# Restore .env if it was backed up
+if [[ -f "$INSTALL_DIR/.env.backup" ]]; then
+    echo "Restoring existing .env..."
+    mv "$INSTALL_DIR/.env.backup" "$INSTALL_DIR/.env"
+fi
 
 # Create .env if doesn't exist
 if [[ ! -f "$INSTALL_DIR/.env" ]]; then
