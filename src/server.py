@@ -126,48 +126,76 @@ def parse_relative_time(time_str: str) -> datetime | None:
 async def add_relation(
     user_id: str,
     relationship: str,
-    target: str,
-    target_type: str | None = None,
+    item: str,
+    item_type: str | None = None,
+    state: str | None = None,
+    note: str | None = None,
+    where: str | None = None,
 ) -> str:
     """
-    Create a relationship from the user to something.
+    Create a relationship from the user to an item.
     This is how "lists" work - the relationship type IS the list.
     
+    IMPORTANT: Parse user input into structured fields:
+    - item: The CORE thing (just "milk", not "milk from coles")
+    - note: Any context, reason, or detail ("aldi was out", "sarah recommended")
+    - where: Location context ("from coles", "at woolies")
+    - state: Current state (pending, in_progress, done, blocked)
+    
     Examples:
-    - "Watch X-Men" → add_relation(user, "WATCH", "X-Men", "movie")
-    - "Buy milk" → add_relation(user, "BUY", "milk", "grocery")
-    - "Read Dune" → add_relation(user, "READ", "Dune", "book")
-    - "Remember: Mom's birthday is March 5" → add_relation(user, "REMEMBER", "Mom's birthday is March 5", "fact")
+    - "Buy milk" → item="milk", relationship="BUY"
+    - "Get milk from Coles" → item="milk", relationship="BUY", where="coles"
+    - "Get milk from Coles, Aldi was out" → item="milk", where="coles", note="aldi was out"
+    - "Watch X-Men" → item="X-Men", relationship="WATCH"
+    - "Watching Shrek rn" → item="Shrek", relationship="WATCH", state="in_progress"
+    - "Watched Dune, loved it" → item="Dune", relationship="WATCH", state="done", note="loved it"
 
     Args:
         user_id: The unique identifier for the user
         relationship: The relationship type (WATCH, BUY, READ, REMEMBER, etc.)
-        target: What to relate to (movie name, item, book, fact, etc.)
-        target_type: Optional type hint (movie, show, book, grocery, fact, etc.)
+        item: The core entity name - just the thing itself, no context
+        item_type: Optional type hint (movie, show, book, grocery, fact, etc.)
+        state: Optional state (pending, in_progress, done, blocked, paused)
+        note: Optional context, reason, or notes about this item
+        where: Optional location context (store, place, etc.)
 
     Returns:
         Confirmation message
     """
     await get_or_create_user(user_id)
-    result = await relate(user_id, relationship, target, target_type)
+
+    # Build properties from structured fields
+    properties = {}
+    if state:
+        properties["state"] = state
+    if note:
+        properties["note"] = note
+    if where:
+        properties["where"] = where
+
+    result = await relate(user_id, relationship, item, item_type, properties if properties else None)
 
     # Make response natural
     rel_lower = relationship.lower()
+    state_info = f" ({state})" if state else ""
+    note_info = f" - {note}" if note else ""
+    where_info = f" from {where}" if where else ""
+
     if rel_lower == "watch":
-        return f"Added '{result['entity']}' to your watch list."
+        return f"Added '{result['entity']}' to your watch list{state_info}{where_info}{note_info}."
     elif rel_lower == "buy":
-        return f"Added '{result['entity']}' to your shopping list."
+        return f"Added '{result['entity']}' to your shopping list{state_info}{where_info}{note_info}."
     elif rel_lower == "read":
-        return f"Added '{result['entity']}' to your reading list."
+        return f"Added '{result['entity']}' to your reading list{state_info}{where_info}{note_info}."
     else:
-        return f"Got it - I'll remember you want to {rel_lower} '{result['entity']}'."
+        return f"Got it - I'll remember you want to {rel_lower} '{result['entity']}'{state_info}{where_info}{note_info}."
 
 
 @mcp.tool()
 async def remove_relation(
     user_id: str,
     relationship: str,
-    target: str,
+    item: str,
 ) -> str:
     """
     Remove a relationship from the user to something.
@@ -175,26 +203,27 @@ async def remove_relation(
     Args:
         user_id: The unique identifier for the user
         relationship: The relationship type to remove
-        target: The thing to disconnect from
+        item: The entity name to disconnect from
 
     Returns:
         Confirmation or error message
     """
-    removed = await unrelate(user_id, relationship, target)
+    removed = await unrelate(user_id, relationship, item)
 
     if removed:
-        return f"Removed '{target}' from your {relationship.lower()} list."
+        return f"Removed '{item}' from your {relationship.lower()} list."
     else:
-        return f"Could not find '{target}' in your {relationship.lower()} list."
+        return f"Could not find '{item}' in your {relationship.lower()} list."
 
 
 @mcp.tool()
 async def update_state(
     user_id: str,
     relationship: str,
-    target: str,
+    item: str,
     state: str | None = None,
     note: str | None = None,
+    where: str | None = None,
 ) -> str:
     """
     Update the state and/or add context to an existing relationship.
@@ -209,17 +238,19 @@ async def update_state(
     - cancelled: No longer wanted
     
     Examples:
-    - "I watched Shrek" → update_state(user, "WATCH", "Shrek", state="done")
-    - "Watched half of Shrek" → update_state(user, "WATCH", "Shrek", state="in_progress", note="watched half")
-    - "No milk at Aldi" → update_state(user, "BUY", "milk", state="blocked", note="out of stock at Aldi")
-    - "Got the bread" → update_state(user, "BUY", "bread", state="done")
+    - "I watched Shrek" → update_state(item="Shrek", relationship="WATCH", state="done")
+    - "Watched half of Shrek" → update_state(item="Shrek", relationship="WATCH", state="in_progress", note="watched half")
+    - "No milk at Aldi" → update_state(item="milk", relationship="BUY", state="blocked", note="out of stock at Aldi")
+    - "Got milk from Coles" → update_state(item="milk", relationship="BUY", state="done", where="coles")
+    - "Got the bread" → update_state(item="bread", relationship="BUY", state="done")
     
     Args:
         user_id: The unique identifier for the user
         relationship: The relationship type (WATCH, BUY, READ, etc.)
-        target: The thing to update
+        item: The entity name to update (just the core name)
         state: New state (done, in_progress, blocked, paused, cancelled, etc.)
         note: Context to preserve (why blocked, progress made, etc.)
+        where: Location context (store, place, etc.)
 
     Returns:
         Confirmation message with context
@@ -238,10 +269,13 @@ async def update_state(
     if note:
         properties["note"] = note
 
+    if where:
+        properties["where"] = where
+
     result = await update_relation(
         user_id,
         relationship,
-        target,
+        item,
         properties,
     )
 
@@ -250,6 +284,7 @@ async def update_state(
         props = result.get('properties', {})
         new_state = props.get('state', state)
         new_note = props.get('note', note)
+        new_where = props.get('where', where)
 
         # Build natural response
         if new_state == "done":
@@ -272,12 +307,17 @@ async def update_state(
         else:
             response = f"Updated '{entity}'."
 
+        context_parts = []
+        if new_where:
+            context_parts.append(f"from {new_where}")
         if new_note and new_state != "done":
-            response += f" ({new_note})"
+            context_parts.append(new_note)
+        if context_parts:
+            response += f" ({', '.join(context_parts)})"
 
         return response
     else:
-        return f"Could not find '{target}' in your {relationship.lower()} list."
+        return f"Could not find '{item}' in your {relationship.lower()} list."
 
 
 @mcp.tool()

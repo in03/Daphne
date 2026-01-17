@@ -151,9 +151,12 @@ async def relate(
     Args:
         user_external_id: The user's external ID
         relationship: The relationship type (e.g., "WATCH", "BUY", "REMEMBER")
-        target_name: The name of the entity to relate to
+        target_name: The name of the entity (should be the core item, not context)
         target_type: Optional type hint for the entity (movie, show, item, etc.)
-        properties: Optional properties to set on the relationship
+        properties: Optional properties to set on the relationship, including:
+            - state: pending, in_progress, done, blocked, etc.
+            - note: Context like "from coles", "aldi was out", etc.
+            - where: Location context
     
     Returns:
         Dict with the created relationship info
@@ -162,7 +165,7 @@ async def relate(
     props["added_at"] = datetime.now(UTC).isoformat()
     props.setdefault("state", "pending")  # Default state
 
-    # Normalize relationship type (handles verb conjugations)
+    # Normalize relationship type
     rel_type = normalize_relationship(relationship)
 
     async with await get_session() as session:

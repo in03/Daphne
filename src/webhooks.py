@@ -13,7 +13,6 @@ These webhooks are configured in:
 import asyncio
 import logging
 import time
-from datetime import UTC, datetime
 from typing import Any
 
 from elevenlabs import AsyncElevenLabs, ElevenLabs
@@ -47,6 +46,18 @@ app = FastAPI(
     description="Webhook handlers for ElevenLabs post-call events",
     version="0.1.0",
 )
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize database on startup."""
+    from .database import init_db
+    try:
+        await init_db()
+        logger.info("Database initialized with constraints and indexes")
+    except Exception as e:
+        logger.error(f"Failed to initialize database: {e}")
+
 
 # Sync ElevenLabs client for webhook signature verification
 _elevenlabs_client = None
@@ -327,43 +338,12 @@ class NoOpAudioInterface(AsyncAudioInterface):
         pass
 
 
-# In-memory cache for last exchanges per user (for conversation continuity)
-# Format: {phone_number: {"user": "message", "agent": "response", "timestamp": datetime}}
-_last_exchanges: dict[str, dict[str, Any]] = {}
-LAST_EXCHANGE_TTL_SECONDS = 300  # 5 minutes
-
-
-def get_last_exchange(phone_number: str) -> str | None:
-    """Get the last exchange for a user if recent enough."""
-    exchange = _last_exchanges.get(phone_number)
-    if not exchange:
-        return None
-
-    # Check if expired
-    age = (datetime.now(UTC) - exchange["timestamp"]).total_seconds()
-    if age > LAST_EXCHANGE_TTL_SECONDS:
-        del _last_exchanges[phone_number]
-        return None
-
-    return f"Agent: {exchange['agent']}\nUser: {exchange['user']}"
-
-
-def store_last_exchange(phone_number: str, user_message: str, agent_response: str):
-    """Store the last exchange for conversation continuity."""
-    _last_exchanges[phone_number] = {
-        "user": user_message,
-        "agent": agent_response,
-        "timestamp": datetime.now(UTC),
-    }
-
-
-async def build_user_context_for_sms(phone_number: str, current_message: str = "") -> dict[str, Any]:
+async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     """
     Build context data for an SMS user.
     
     Args:
         phone_number: The user's phone number (E.164 format)
-        current_message: The current message being processed
         
     Returns:
         Dictionary of dynamic variables for the conversation
@@ -375,19 +355,7 @@ async def build_user_context_for_sms(phone_number: str, current_message: str = "
     if not user.get("phone_number"):
         await update_user(phone_number, phone_number=phone_number)
 
-    # Check for last exchange (for conversation continuity)
-    last_exchange = get_last_exchange(phone_number)
-    if last_exchange and current_message:
-        # Format as immediate context
-        immediate_context = f"""LAST EXCHANGE (this is a continuation - the user is responding to your previous message):
-{last_exchange}
-
-Current message: {current_message}
-Treat this as a direct response to your previous question."""
-    else:
-        immediate_context = "No recent exchange - this is a new conversation."
-
-    # Get last 5 conversations (historical context)
+    # Get last 5 conversations
     recent_contexts = await get_recent_conversation_context(phone_number, limit=5)
     recent_conversations = "None yet."
     if recent_contexts:
@@ -405,7 +373,6 @@ Treat this as a direct response to your previous question."""
 
     return {
         "user_id": phone_number,
-        "last_exchange": immediate_context,
         "recent_conversations": recent_conversations,
         "pending_reminder_count": reminder_count,
         "user_lists": ", ".join(user_lists[:5]) if user_lists else "None yet.",
@@ -435,9 +402,9 @@ async def process_sms_with_elevenlabs(
         logger.error("ElevenLabs API key or Agent ID not configured")
         return "Sorry, I'm not configured properly. Please try again later."
 
-    # Build user context (including last exchange for continuity)
+    # Build user context
     try:
-        dynamic_vars = await build_user_context_for_sms(phone_number, current_message=message)
+        dynamic_vars = await build_user_context_for_sms(phone_number)
         logger.debug(f"Built context for {phone_number}: {dynamic_vars}")
     except Exception as e:
         logger.error(f"Failed to build user context for {phone_number}: {e}", exc_info=True)
@@ -641,6 +608,16 @@ async def process_sms_with_elevenlabs(
             logger.warning(f"No response text collected for {phone_number}")
             response_text = "I didn't have anything to say. How can I help you?"
 
+        # Don't call end_session() - that causes "client ended call" in ElevenLabs
+        # Instead, spawn a background task to wait for server to end naturally
+        # This allows us to return the HTTP response immediately while keeping
+        # the conversation alive until mutual silence detection kicks in
+        if conversation._task and not conversation._task.done():
+            asyncio.create_task(
+                _wait_for_conversation_end(conversation, phone_number)
+            )
+            conversation = None  # Prevent finally block from touching it
+
         return response_text
 
     except Exception as e:
@@ -649,13 +626,46 @@ async def process_sms_with_elevenlabs(
         logger.error(f"Full traceback: {traceback.format_exc()}")
         return f"Sorry, something went wrong: {str(e)[:100]}. Please try again."
     finally:
-        # Clean up
-        if conversation:
+        # Only clean up if conversation wasn't handed off to background task
+        if conversation and conversation._task and not conversation._task.done():
+            logger.debug(f"Force-cancelling conversation task for {phone_number}")
+            conversation._task.cancel()
             try:
-                logger.debug(f"Ending conversation session for {phone_number}")
-                await conversation.end_session()
-            except Exception as e:
-                logger.warning(f"Error ending conversation session: {e}")
+                await conversation._task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+
+async def _wait_for_conversation_end(conversation, phone_number: str):
+    """
+    Wait for ElevenLabs server to end the conversation naturally.
+    
+    This runs in the background after we've returned the HTTP response,
+    allowing the conversation to end via mutual silence detection rather
+    than the client forcefully closing it.
+    """
+    server_end_timeout = 3600.0  # 1 hour max - server's silence detection should kick in much sooner
+    
+    try:
+        if conversation._task and not conversation._task.done():
+            logger.debug(f"Background: waiting for server to end conversation for {phone_number}")
+            await asyncio.wait_for(
+                asyncio.shield(conversation._task),
+                timeout=server_end_timeout,
+            )
+            logger.info(f"Conversation ended naturally by server for {phone_number}")
+    except TimeoutError:
+        logger.warning(f"Server didn't end conversation within {server_end_timeout}s for {phone_number}, forcing close")
+        if conversation._task and not conversation._task.done():
+            conversation._task.cancel()
+            try:
+                await conversation._task
+            except asyncio.CancelledError:
+                pass
+    except asyncio.CancelledError:
+        logger.debug(f"Background conversation wait was cancelled for {phone_number}")
+    except Exception as e:
+        logger.warning(f"Error waiting for conversation end for {phone_number}: {e}")
 
 
 def format_twilio_response(message: str) -> Response:
@@ -668,10 +678,14 @@ def format_twilio_response(message: str) -> Response:
     Returns:
         FastAPI Response with TwiML content
     """
+    import html
+    # Escape special XML characters to prevent broken TwiML
+    safe_message = html.escape(message)
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Message>{message}</Message>
+    <Message>{safe_message}</Message>
 </Response>"""
+    logger.debug(f"TwiML response: {twiml[:200]}...")
     return Response(content=twiml, media_type="application/xml")
 
 
@@ -707,9 +721,6 @@ async def handle_twilio_sms(
 
         # Process through ElevenLabs
         response = await process_sms_with_elevenlabs(phone_number, message_text)
-
-        # Store exchange for conversation continuity
-        store_last_exchange(phone_number, message_text, response)
 
         logger.info(f"Responding to {phone_number}: {response[:50]}...")
 
@@ -845,12 +856,12 @@ async def admin_dashboard(request: Request, token: str | None = None):
     # Query Neo4j for dashboard data
     async with await get_session() as session:
         # Get users
-        users_result = await session.run("MATCH (u:User) RETURN u {.*} as user")
+        users_result = await session.run("MATCH (u:User) RETURN u {.*, id: id(u)} as user")
         users = [r["user"] async for r in users_result]
 
         # Get entities (limit to recent 50)
         entities_result = await session.run(
-            "MATCH (e:Entity) RETURN e {.*} as entity ORDER BY e.created_at DESC LIMIT 50"
+            "MATCH (e:Entity) RETURN e {.*, id: id(e)} as entity ORDER BY e.created_at DESC LIMIT 50"
         )
         entities = [r["entity"] async for r in entities_result]
 
@@ -1063,7 +1074,7 @@ async def health_check() -> dict[str, str]:
     return {"status": "healthy"}
 
 
-def run_webhook_server(host: str | None = None, port: int | None = None, reload: bool = True):
+def run_webhook_server(host: str | None = None, port: int | None = None, reload: bool | None = None):
     """
     Run the webhook server.
 
@@ -1073,13 +1084,26 @@ def run_webhook_server(host: str | None = None, port: int | None = None, reload:
     Args:
         host: Host to bind to (defaults to settings.webhook_host)
         port: Port to bind to (defaults to settings.webhook_port)
-        reload: Enable auto-reload on file changes (default: True)
+        reload: Enable auto-reload on file changes (default: False in production)
     """
+    import os
     import uvicorn
+
+    # Configure logging FIRST - critical for debugging
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
 
     # Use settings if not overridden
     host = host or settings.webhook_host
     port = port or settings.webhook_port
+
+    # Default reload based on environment - disabled in production
+    if reload is None:
+        reload = os.environ.get("DEBUG", "").lower() in ("true", "1", "yes")
+
+    logger.info(f"Starting webhook server on {host}:{port} (reload={reload})")
 
     # Uvicorn reload requires an import string, not the app object
     if reload:
@@ -1090,8 +1114,8 @@ def run_webhook_server(host: str | None = None, port: int | None = None, reload:
             reload=reload,
         )
     else:
-        # Direct app object works when reload is disabled
-        uvicorn.run(app, host=host, port=port, reload=reload)
+        # Direct app object works when reload is disabled (production)
+        uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":
