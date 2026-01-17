@@ -13,30 +13,22 @@ These webhooks are configured in:
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from elevenlabs import AsyncElevenLabs, ElevenLabs
 from elevenlabs.conversational_ai.conversation import (
-    AgentChatResponsePartType,
-    AsyncAudioInterface,
-    AsyncConversation,
-    ConversationInitiationData,
-)
+    AgentChatResponsePartType, AsyncAudioInterface, AsyncConversation,
+    ConversationInitiationData)
 from elevenlabs.errors import BadRequestError
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
 from .config import settings
-from .database import (
-    get_all_relationship_types,
-    get_or_create_user,
-    get_pending_reminders,
-    get_recent_conversation_context,
-    get_session,
-    save_conversation_context,
-    update_user,
-)
+from .database import (get_all_relationship_types, get_or_create_user,
+                       get_pending_reminders, get_recent_conversation_context,
+                       get_session, save_conversation_context, update_user)
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +330,266 @@ class NoOpAudioInterface(AsyncAudioInterface):
         pass
 
 
+# =========================================================================
+# CONVERSATION SESSION MANAGEMENT
+# =========================================================================
+
+class ConversationSession:
+    """
+    Manages an active ElevenLabs conversation for a user.
+    
+    This allows multiple SMS messages to be sent to the same conversation,
+    rather than creating a new conversation for each message.
+    """
+
+    def __init__(self, phone_number: str, conversation: AsyncConversation):
+        self.phone_number = phone_number
+        self.conversation = conversation
+        self.created_at = datetime.now(UTC)
+
+        # Response tracking - reset for each message
+        self.agent_response_text = ""
+        self.response_complete = asyncio.Event()
+        self.last_response_time: float | None = None
+
+        # MCP tool tracking
+        self.active_mcp_tools: dict[str, Any] = {}
+        self.tool_tracking_lock = asyncio.Lock()
+
+        # Session state
+        self.is_active = True
+        self.message_count = 0
+
+    def _check_and_set_complete(self):
+        """Check if response is complete (have text and no active tools)."""
+        if self.agent_response_text and len(self.active_mcp_tools) == 0:
+            if not self.response_complete.is_set():
+                logger.debug(f"[{self.phone_number}] No active tools, marking response complete")
+                self.response_complete.set()
+
+    async def on_agent_chat_response_part(self, text: str, part_type):
+        """Called when agent sends text response parts."""
+        if part_type == AgentChatResponsePartType.START:
+            self.agent_response_text = text
+            logger.debug(f"[{self.phone_number}] Agent response START: {text[:50]}...")
+        elif part_type == AgentChatResponsePartType.DELTA:
+            self.agent_response_text += text
+        elif part_type == AgentChatResponsePartType.STOP:
+            self.agent_response_text += text
+            self.last_response_time = time.time()
+            logger.debug(f"[{self.phone_number}] Agent response STOP, length: {len(self.agent_response_text)}")
+            async with self.tool_tracking_lock:
+                self._check_and_set_complete()
+
+    async def on_agent_response(self, response: str):
+        """Called when agent finishes responding (fallback)."""
+        self.agent_response_text = response
+        self.last_response_time = time.time()
+        logger.debug(f"[{self.phone_number}] Agent response (fallback): {response[:50]}...")
+        async with self.tool_tracking_lock:
+            self._check_and_set_complete()
+
+    async def track_mcp_tool_call(self, message: dict):
+        """Track MCP tool call state."""
+        mcp_tool_call = message.get("mcp_tool_call", {})
+        tool_call_id = mcp_tool_call.get("tool_call_id")
+        tool_name = mcp_tool_call.get("tool_name")
+        state = mcp_tool_call.get("state")
+
+        async with self.tool_tracking_lock:
+            if state in ("loading", "awaiting_approval"):
+                self.active_mcp_tools[tool_call_id] = {
+                    "tool_name": tool_name,
+                    "state": state,
+                    "start_time": time.time()
+                }
+                logger.info(f"[{self.phone_number}] MCP tool started: {tool_name} (ID: {tool_call_id})")
+            elif state in ("success", "failure"):
+                if tool_call_id in self.active_mcp_tools:
+                    tool_info = self.active_mcp_tools.pop(tool_call_id)
+                    duration = time.time() - tool_info["start_time"]
+                    logger.info(f"[{self.phone_number}] MCP tool completed: {tool_name} ({state}, {duration:.2f}s)")
+                    self._check_and_set_complete()
+
+    def reset_for_new_message(self):
+        """Reset response state for a new incoming message."""
+        self.agent_response_text = ""
+        self.response_complete.clear()
+        self.last_response_time = None
+        self.active_mcp_tools.clear()
+        self.message_count += 1
+
+    async def send_message_and_wait(self, message: str, timeout: float = 120.0) -> str:
+        """Send a message and wait for the agent's response."""
+        self.reset_for_new_message()
+
+        logger.debug(f"[{self.phone_number}] Sending message #{self.message_count}: {message[:50]}...")
+        await self.conversation.send_user_message(message)
+
+        try:
+            await asyncio.wait_for(self.response_complete.wait(), timeout=timeout)
+            response = self.agent_response_text.strip()
+            logger.info(f"[{self.phone_number}] Got response: {response[:50]}...")
+            return response
+        except TimeoutError:
+            if self.agent_response_text:
+                logger.warning(f"[{self.phone_number}] Timeout but have partial response")
+                return self.agent_response_text.strip()
+            logger.warning(f"[{self.phone_number}] Timeout waiting for response")
+            return "Sorry, I'm taking too long. Please try again."
+
+    def mark_ended(self):
+        """Mark this session as ended."""
+        self.is_active = False
+        logger.info(f"[{self.phone_number}] Session ended after {self.message_count} messages")
+
+
+# Global registry of active conversation sessions per phone number
+_active_sessions: dict[str, ConversationSession] = {}
+_sessions_lock = asyncio.Lock()
+
+
+async def get_or_create_session(phone_number: str) -> ConversationSession:
+    """
+    Get existing conversation session or create a new one.
+    
+    This allows follow-up SMS messages to continue the same conversation.
+    """
+    async with _sessions_lock:
+        # Check for existing active session
+        if phone_number in _active_sessions:
+            session = _active_sessions[phone_number]
+            if session.is_active and session.conversation._task and not session.conversation._task.done():
+                logger.info(f"[{phone_number}] Reusing existing conversation session")
+                return session
+            else:
+                # Session ended, remove it
+                logger.debug(f"[{phone_number}] Existing session is no longer active, creating new one")
+                del _active_sessions[phone_number]
+
+        # Create new session
+        logger.info(f"[{phone_number}] Creating new conversation session")
+        session = await _create_new_session(phone_number)
+        _active_sessions[phone_number] = session
+        return session
+
+
+async def _create_new_session(phone_number: str) -> ConversationSession:
+    """Create a new ElevenLabs conversation session."""
+    # Build user context
+    try:
+        dynamic_vars = await build_user_context_for_sms(phone_number)
+        logger.debug(f"[{phone_number}] Built context: {dynamic_vars}")
+    except Exception as e:
+        logger.error(f"[{phone_number}] Failed to build context: {e}")
+        dynamic_vars = {"user_id": phone_number}
+
+    # Create client and config
+    client = AsyncElevenLabs(api_key=settings.elevenlabs_api_key)
+    config = ConversationInitiationData(
+        dynamic_variables=dynamic_vars,
+        user_id=phone_number,
+    )
+
+    # Create placeholder session (will be populated with conversation)
+    session = None
+
+    # Patch SDK methods (same as before)
+    async def patched_start_session(self):
+        if self.requires_auth:
+            response = await self.client.conversational_ai.conversations.get_signed_url(
+                agent_id=self.agent_id
+            )
+            signed_url = response.signed_url
+            from elevenlabs.version import __version__
+            separator = "&" if "?" in signed_url else "?"
+            ws_url = f"{signed_url}{separator}source=python_sdk&version={__version__}"
+        else:
+            ws_url = self._get_wss_url()
+        self._task = asyncio.create_task(self._run(ws_url))
+
+    original_handle_message = AsyncConversation._handle_message_core_async
+
+    async def patched_handle_message(self, message, message_handler):
+        message_type = message.get("type")
+        if message_type == "mcp_tool_call" and session:
+            await session.track_mcp_tool_call(message)
+        elif message_type == "agent_tool_response":
+            tool_response = message.get("agent_tool_response", {})
+            logger.info(f"Agent tool response: {tool_response.get('tool_name')} (error: {tool_response.get('is_error', False)})")
+        await original_handle_message(self, message, message_handler)
+
+    # Apply patches
+    AsyncConversation.start_session = patched_start_session
+    AsyncConversation._handle_message_core_async = patched_handle_message
+
+    # Use a holder dict so callbacks can reference the session after it's created
+    session_holder: dict[str, ConversationSession | None] = {"session": None}
+
+    async def chat_response_callback(text: str, part_type):
+        """Route chat response to session."""
+        if session_holder["session"]:
+            await session_holder["session"].on_agent_chat_response_part(text, part_type)
+
+    async def agent_response_callback(response: str):
+        """Route agent response to session."""
+        if session_holder["session"]:
+            await session_holder["session"].on_agent_response(response)
+
+    # Create conversation with callbacks
+    conversation = AsyncConversation(
+        client=client,
+        agent_id=settings.elevenlabs_agent_id,
+        user_id=phone_number,
+        requires_auth=True,
+        audio_interface=NoOpAudioInterface(),
+        config=config,
+        callback_agent_chat_response_part=chat_response_callback,
+        callback_agent_response=agent_response_callback,
+    )
+
+    # Create session object and register it with the holder
+    session = ConversationSession(phone_number, conversation)
+    session_holder["session"] = session
+
+    # Start the conversation
+    await conversation.start_session()
+
+    # Wait for initialization
+    max_wait = 5.0
+    waited = 0.0
+    while conversation._conversation_id is None and waited < max_wait:
+        await asyncio.sleep(0.1)
+        waited += 0.1
+
+    if conversation._conversation_id is None:
+        raise RuntimeError(f"Conversation failed to initialize for {phone_number}")
+
+    logger.info(f"[{phone_number}] New session initialized (conv_id: {conversation._conversation_id[:20]}...)")
+
+    # Start background cleanup when conversation ends
+    asyncio.create_task(_monitor_session_end(phone_number, session))
+
+    return session
+
+
+async def _monitor_session_end(phone_number: str, session: ConversationSession):
+    """Monitor for conversation end and clean up."""
+    try:
+        if session.conversation._task:
+            await session.conversation._task
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.warning(f"[{phone_number}] Conversation task error: {e}")
+    finally:
+        session.mark_ended()
+        async with _sessions_lock:
+            if phone_number in _active_sessions and _active_sessions[phone_number] is session:
+                del _active_sessions[phone_number]
+                logger.info(f"[{phone_number}] Session removed from active sessions")
+
+
 async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     """
     Build context data for an SMS user.
@@ -382,13 +634,14 @@ async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
 async def process_sms_with_elevenlabs(
     phone_number: str,
     message: str,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = 120.0,
 ) -> str:
     """
     Process an SMS message through ElevenLabs conversational AI.
     
-    Creates a text-only conversation, sends the user's message,
-    waits for the agent response, then closes the session.
+    Uses session management to reuse existing conversations for follow-up messages.
+    New conversations are created automatically when needed and stay alive
+    until the server ends them via mutual silence detection.
     
     Args:
         phone_number: User's phone number (used as user_id)
@@ -402,270 +655,24 @@ async def process_sms_with_elevenlabs(
         logger.error("ElevenLabs API key or Agent ID not configured")
         return "Sorry, I'm not configured properly. Please try again later."
 
-    # Build user context
     try:
-        dynamic_vars = await build_user_context_for_sms(phone_number)
-        logger.debug(f"Built context for {phone_number}: {dynamic_vars}")
-    except Exception as e:
-        logger.error(f"Failed to build user context for {phone_number}: {e}", exc_info=True)
-        dynamic_vars = {"user_id": phone_number}  # At minimum, agent needs user_id for tools
+        # Get or create a conversation session for this user
+        session = await get_or_create_session(phone_number)
 
-    # Create async ElevenLabs client
-    client = AsyncElevenLabs(api_key=settings.elevenlabs_api_key)
+        # Send message and wait for response
+        response = await session.send_message_and_wait(message, timeout=timeout_seconds)
 
-    # Track the agent's response (use chat response parts for text)
-    agent_response_text = ""
-    response_complete = asyncio.Event()
-    last_response_time = None
-
-    # Track MCP tool calls to ensure we wait for completion
-    active_mcp_tools = {}  # tool_call_id -> state
-    tool_tracking_lock = asyncio.Lock()
-
-    def check_and_set_complete():
-        """Check if we should mark response as complete (no active tools and have text)."""
-        # Only mark complete if we have text AND no active tools
-        if agent_response_text and len(active_mcp_tools) == 0:
-            if not response_complete.is_set():
-                logger.debug("No active tools, marking response complete")
-                response_complete.set()
-
-    async def on_agent_chat_response_part(text: str, part_type):
-        """Called when agent sends text response parts (streaming)."""
-        nonlocal agent_response_text, last_response_time
-
-        if part_type == AgentChatResponsePartType.START:
-            agent_response_text = text
-            logger.debug(f"Agent response START: {text[:50]}...")
-        elif part_type == AgentChatResponsePartType.DELTA:
-            agent_response_text += text
-        elif part_type == AgentChatResponsePartType.STOP:
-            agent_response_text += text
-            last_response_time = time.time()
-            logger.debug(f"Agent response STOP, final length: {len(agent_response_text)}")
-            # Check if we can mark complete (may have active tools)
-            async with tool_tracking_lock:
-                check_and_set_complete()
-
-    async def on_agent_response(response: str):
-        """Called when agent finishes responding (fallback)."""
-        nonlocal agent_response_text, last_response_time
-        agent_response_text = response
-        last_response_time = time.time()
-        logger.debug(f"Agent response (fallback): {response[:50]}...")
-        # Check if we can mark complete
-        async with tool_tracking_lock:
-            check_and_set_complete()
-
-    # Create conversation config with dynamic variables
-    config = ConversationInitiationData(
-        dynamic_variables=dynamic_vars,
-        user_id=phone_number,
-    )
-
-    # Create the conversation
-    conversation = None
-    try:
-        # Workaround for SDK bug: AsyncConversation.start_session() calls _get_signed_url()
-        # synchronously, but it should await it. We'll patch start_session to handle this.
-        original_start_session = AsyncConversation.start_session
-
-        async def patched_start_session(self):
-            """Patched version that properly awaits get_signed_url for async clients."""
-            if self.requires_auth:
-                # Get signed URL manually with await
-                response = await self.client.conversational_ai.conversations.get_signed_url(
-                    agent_id=self.agent_id
-                )
-                signed_url = response.signed_url
-                # Append source and version query parameters
-                from elevenlabs.version import __version__
-                separator = "&" if "?" in signed_url else "?"
-                ws_url = f"{signed_url}{separator}source=python_sdk&version={__version__}"
-            else:
-                ws_url = self._get_wss_url()
-
-            self._task = asyncio.create_task(self._run(ws_url))
-
-        # Patch the method
-        AsyncConversation.start_session = patched_start_session
-
-        # Patch message handler to track MCP tool calls
-        original_handle_message_core_async = AsyncConversation._handle_message_core_async
-
-        async def patched_handle_message_core_async(self, message, message_handler):
-            """Patched message handler that tracks MCP tool calls and agent_tool_response."""
-            message_type = message.get("type")
-
-            # Track MCP tool calls
-            if message_type == "mcp_tool_call":
-                mcp_tool_call = message.get("mcp_tool_call", {})
-                tool_call_id = mcp_tool_call.get("tool_call_id")
-                tool_name = mcp_tool_call.get("tool_name")
-                state = mcp_tool_call.get("state")  # loading, awaiting_approval, success, failure
-
-                async with tool_tracking_lock:
-                    if state in ("loading", "awaiting_approval"):
-                        active_mcp_tools[tool_call_id] = {
-                            "tool_name": tool_name,
-                            "state": state,
-                            "start_time": time.time()
-                        }
-                        logger.info(f"MCP tool call started: {tool_name} (ID: {tool_call_id}, state: {state})")
-                    elif state in ("success", "failure"):
-                        if tool_call_id in active_mcp_tools:
-                            tool_info = active_mcp_tools.pop(tool_call_id)
-                            duration = time.time() - tool_info["start_time"]
-                            logger.info(f"MCP tool call completed: {tool_name} (ID: {tool_call_id}, state: {state}, duration: {duration:.2f}s)")
-                            # Check if we should mark response complete now
-                            check_and_set_complete()
-                        else:
-                            logger.debug(f"MCP tool call completed (untracked): {tool_name} (ID: {tool_call_id}, state: {state})")
-
-            # Track agent_tool_response (non-MCP tools)
-            elif message_type == "agent_tool_response":
-                tool_response = message.get("agent_tool_response", {})
-                tool_name = tool_response.get("tool_name")
-                tool_call_id = tool_response.get("tool_call_id")
-                is_error = tool_response.get("is_error", False)
-                logger.info(f"Agent tool response: {tool_name} (ID: {tool_call_id}, error: {is_error})")
-
-            # Call original handler
-            await original_handle_message_core_async(self, message, message_handler)
-
-        # Apply the patch
-        AsyncConversation._handle_message_core_async = patched_handle_message_core_async
-
-        conversation = AsyncConversation(
-            client=client,
-            agent_id=settings.elevenlabs_agent_id,
-            user_id=phone_number,
-            requires_auth=True,  # Use auth with patched method
-            audio_interface=NoOpAudioInterface(),
-            config=config,
-            callback_agent_chat_response_part=on_agent_chat_response_part,
-            callback_agent_response=on_agent_response,  # Fallback
-        )
-
-        logger.info(f"Starting ElevenLabs conversation for {phone_number}")
-
-        # Start the session (now with our patched version)
-        await conversation.start_session()
-        logger.debug(f"Conversation session started for {phone_number}")
-
-        # Wait for conversation to be fully initialized (conversation_id set)
-        # This happens when conversation_initiation_metadata is received
-        max_wait_time = 5.0  # Maximum time to wait for initialization
-        wait_interval = 0.1  # Check every 100ms
-        waited = 0.0
-        while conversation._conversation_id is None and waited < max_wait_time:
-            await asyncio.sleep(wait_interval)
-            waited += wait_interval
-
-        if conversation._conversation_id is None:
-            logger.error(f"Conversation failed to initialize within {max_wait_time}s for {phone_number}")
-            return "Sorry, I'm having trouble starting our conversation. Please try again."
-
-        logger.debug(f"Conversation initialized (ID: {conversation._conversation_id[:20]}...) for {phone_number}")
-
-        # Small delay to ensure websocket is ready
-        await asyncio.sleep(0.5)
-
-        # Send the user's message
-        logger.debug(f"Sending user message to agent: {message[:50]}...")
-        await conversation.send_user_message(message)
-
-        # Wait for response with extended timeout
-        # Since transactions are quick and agent has built-in timeout, we use a longer timeout
-        # This allows MCP tools to complete without rushing
-        extended_timeout = max(timeout_seconds, 120.0)  # At least 120 seconds
-        try:
-            logger.debug(f"Waiting for agent response (timeout: {extended_timeout}s, tracking MCP tool calls)...")
-            await asyncio.wait_for(
-                response_complete.wait(),
-                timeout=extended_timeout,
-            )
-            logger.info(f"Received agent response for {phone_number}: {agent_response_text[:50]}...")
-        except TimeoutError:
-            # Check if we have active tools
-            async with tool_tracking_lock:
-                if active_mcp_tools:
-                    logger.warning(f"Timeout but {len(active_mcp_tools)} MCP tools still active for {phone_number}")
-                else:
-                    logger.warning(f"Timeout waiting for ElevenLabs response for {phone_number} after {extended_timeout}s")
-
-            # If we have partial text, return it
-            if agent_response_text:
-                logger.info(f"Returning partial response after timeout: {agent_response_text[:50]}...")
-                return agent_response_text.strip()
-            return "Sorry, I'm taking too long to respond. Please try again."
-
-        # Get the response
-        response_text = None
-        if agent_response_text:
-            response_text = agent_response_text.strip()
-        else:
-            logger.warning(f"No response text collected for {phone_number}")
-            response_text = "I didn't have anything to say. How can I help you?"
-
-        # Don't call end_session() - that causes "client ended call" in ElevenLabs
-        # Instead, spawn a background task to wait for server to end naturally
-        # This allows us to return the HTTP response immediately while keeping
-        # the conversation alive until mutual silence detection kicks in
-        if conversation._task and not conversation._task.done():
-            asyncio.create_task(
-                _wait_for_conversation_end(conversation, phone_number)
-            )
-            conversation = None  # Prevent finally block from touching it
-
-        return response_text
+        return response
 
     except Exception as e:
-        logger.error(f"Error in ElevenLabs conversation for {phone_number}: {e}", exc_info=True)
-        import traceback
-        logger.error(f"Full traceback: {traceback.format_exc()}")
-        return f"Sorry, something went wrong: {str(e)[:100]}. Please try again."
-    finally:
-        # Only clean up if conversation wasn't handed off to background task
-        if conversation and conversation._task and not conversation._task.done():
-            logger.debug(f"Force-cancelling conversation task for {phone_number}")
-            conversation._task.cancel()
-            try:
-                await conversation._task
-            except (asyncio.CancelledError, Exception):
-                pass
+        logger.error(f"[{phone_number}] Error processing SMS: {e}", exc_info=True)
 
+        # Try to clean up failed session
+        async with _sessions_lock:
+            if phone_number in _active_sessions:
+                del _active_sessions[phone_number]
 
-async def _wait_for_conversation_end(conversation, phone_number: str):
-    """
-    Wait for ElevenLabs server to end the conversation naturally.
-    
-    This runs in the background after we've returned the HTTP response,
-    allowing the conversation to end via mutual silence detection rather
-    than the client forcefully closing it.
-    """
-    server_end_timeout = 3600.0  # 1 hour max - server's silence detection should kick in much sooner
-    
-    try:
-        if conversation._task and not conversation._task.done():
-            logger.debug(f"Background: waiting for server to end conversation for {phone_number}")
-            await asyncio.wait_for(
-                asyncio.shield(conversation._task),
-                timeout=server_end_timeout,
-            )
-            logger.info(f"Conversation ended naturally by server for {phone_number}")
-    except TimeoutError:
-        logger.warning(f"Server didn't end conversation within {server_end_timeout}s for {phone_number}, forcing close")
-        if conversation._task and not conversation._task.done():
-            conversation._task.cancel()
-            try:
-                await conversation._task
-            except asyncio.CancelledError:
-                pass
-    except asyncio.CancelledError:
-        logger.debug(f"Background conversation wait was cancelled for {phone_number}")
-    except Exception as e:
-        logger.warning(f"Error waiting for conversation end for {phone_number}: {e}")
+        return "Sorry, something went wrong. Please try again."
 
 
 def format_twilio_response(message: str) -> Response:
@@ -679,6 +686,7 @@ def format_twilio_response(message: str) -> Response:
         FastAPI Response with TwiML content
     """
     import html
+
     # Escape special XML characters to prevent broken TwiML
     safe_message = html.escape(message)
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -1087,6 +1095,7 @@ def run_webhook_server(host: str | None = None, port: int | None = None, reload:
         reload: Enable auto-reload on file changes (default: False in production)
     """
     import os
+
     import uvicorn
 
     # Configure logging FIRST - critical for debugging
