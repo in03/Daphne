@@ -1,0 +1,64 @@
+# Graphiti MCP Server Configuration
+# Mount this file into the container at /app/mcp/config/config.yaml
+
+server:
+  transport: "http"
+
+# LLM Configuration - OpenAI
+llm:
+  provider: "openai"
+  model: "gpt-4o-mini"  # Cost-effective default
+
+# Embedder Configuration - OpenAI
+embedder:
+  provider: "openai"
+  model: "text-embedding-3-small"
+
+# Database Configuration - FalkorDB
+database:
+  provider: "falkordb"
+  providers:
+    falkordb:
+      uri: "${FALKORDB_URI:-redis://falkordb:6379}"
+      database: "${FALKORDB_DATABASE:-daphne}"
+
+# Graphiti Entity Types
+# Custom types for Daphne's personal knowledge use case:
+# - Person: Family, friends, colleagues (critical - not in defaults!)
+# - ListItem: Shopping, watch, Christmas, todo items with state
+# - KnownFact: Settings, procedures, facts that can be updated over time
+graphiti:
+  group_id: "${GRAPHITI_GROUP_ID:-daphne}"
+  entity_types:
+    # === CUSTOM TYPES FOR DAPHNE ===
+    
+    # People the user knows - CRITICAL, not in Graphiti defaults!
+    - name: "Person"
+      description: "A person the user knows - family members (son, wife, parent), friends, colleagues, or anyone mentioned by name. Includes their relationship to the user."
+    
+    # Items on any kind of list with state tracking
+    - name: "ListItem"
+      description: "An item on a list - shopping, watch list, reading list, Christmas gifts, todos. Has state (pending, in_progress, done, blocked) and may be associated with a person (gift recipient) or location (where to get it)."
+    
+    # Facts and settings that can be updated/superseded
+    - name: "KnownFact"
+      description: "A piece of knowledge, setting, or reference the user wants to remember - appliance settings, procedures, how-to info. Can be updated over time (new info supersedes old)."
+    
+    # === STANDARD TYPES ===
+    
+    - name: "Preference"
+      description: "User preferences, choices, opinions, or selections - likes, dislikes, favorites"
+    - name: "Procedure"
+      description: "Standard operating procedures and sequential instructions - how to do things"
+    - name: "Location"
+      description: "Physical or virtual places - stores, addresses, venues"
+    - name: "Event"
+      description: "Time-bound activities, occurrences, or experiences - appointments, birthdays, occasions"
+    - name: "Organization"
+      description: "Companies, institutions, groups, or formal entities"
+    - name: "Document"
+      description: "Information content - books, articles, movies, shows, videos, podcasts"
+    - name: "Topic"
+      description: "Subject of conversation or knowledge domain (fallback for general concepts)"
+    - name: "Object"
+      description: "Physical items, tools, devices, or possessions (fallback for things)"

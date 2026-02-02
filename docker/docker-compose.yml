@@ -1,0 +1,60 @@
+# Graphiti + FalkorDB Stack for Dockge
+#
+# Uses the public Graphiti MCP image with OpenAI
+#
+# Option 1: Set OPENAI_API_KEY in Dockge environment variables
+# Option 2: Use config.yaml file (mount it into the container)
+
+services:
+  # FalkorDB - Graph Database (Redis-compatible)
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: daphne-falkordb
+    ports:
+      - "6379:6379"   # Redis protocol
+      - "3000:3000"   # FalkorDB Browser UI
+    environment:
+      - BROWSER=1
+    volumes:
+      - falkordb_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Graphiti MCP Server (public image with OpenAI)
+  graphiti-mcp:
+    image: zepai/knowledge-graph-mcp:standalone
+    container_name: daphne-graphiti-mcp
+    ports:
+      - "8000:8000"   # MCP Server endpoint
+    environment:
+      # Option 1: Pass via environment variable (set in Dockge)
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # Option 2: Can also be in config.yaml (see below)
+      
+      # FalkorDB Connection
+      - FALKORDB_URI=redis://falkordb:6379
+      - FALKORDB_DATABASE=daphne
+      
+      # Graphiti Configuration
+      - GRAPHITI_GROUP_ID=daphne
+      - SEMAPHORE_LIMIT=10
+      
+      # Config file path (if using config.yaml)
+      - CONFIG_PATH=/app/mcp/config/config.yaml
+    volumes:
+      # Option 2: Mount config file (if Dockge supports file mounts)
+      # Uncomment if you want to use config.yaml instead of env vars
+      # - ./config.yaml:/app/mcp/config/config.yaml:ro
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  falkordb_data:
+    driver: local

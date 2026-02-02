@@ -1,37 +1,40 @@
 [project]
 name = "daphne"
-version = "0.1.0"
-description = "Conversational Personal Knowledge Management System with ElevenLabs AI"
+version = "0.3.0"
+description = "Personal Knowledge Graph Agent powered by Google ADK, Gemini, and Graphiti"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Your Name", email = "you@example.com" }]
-keywords = ["pkms", "knowledge-management", "elevenlabs", "mcp", "ai"]
+keywords = ["pkms", "knowledge-management", "adk", "gemini", "ai", "graphiti", "knowledge-graph"]
 
 dependencies = [
-    # FastMCP Server
-    "fastmcp>=0.4.0",
-    # Graph Database
-    "neo4j>=5.0.0",
-    # Scheduler (cross-platform cron alternative)
-    "apscheduler>=3.10.0",
-    # ElevenLabs API
-    "elevenlabs>=1.0.0",
+    # Google Agent Development Kit
+    "google-adk>=1.0.0",
+    # HTTP client for Graphiti MCP server
     "httpx>=0.27.0",
-    # Webhook Server
-    "fastapi>=0.109.0",
-    "uvicorn>=0.27.0",
+    # Event loop nesting support (for ADK web server compatibility)
+    "nest-asyncio>=1.6.0",
     # Environment and config
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
-    "twilio>=9.9.1",
 ]
 
 [project.optional-dependencies]
-sms = [
-    # Twilio for SMS failover
-    "twilio>=8.0.0",
+# Direct Graphiti integration (alternative to MCP server)
+graphiti = [
+    "graphiti-core[falkordb,google-genai]>=0.5.0",
+]
+# Legacy ElevenLabs/Twilio/Neo4j integration
+legacy = [
+    "neo4j>=5.0.0",
+    "elevenlabs>=1.0.0",
+    "twilio>=9.9.1",
+    "fastmcp>=0.4.0",
+    "fastapi>=0.109.0",
+    "uvicorn>=0.27.0",
+    "apscheduler>=3.10.0",
 ]
 dev = [
     "pytest>=8.0.0",
@@ -40,7 +43,8 @@ dev = [
 ]
 
 [project.scripts]
-daphne = "src.main:cli"
+# Legacy commands (ElevenLabs-based)
+daphne-legacy = "src.main:cli"
 daphne-webhooks = "src.webhooks:run_webhook_server"
 
 [build-system]
@@ -48,7 +52,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src"]
+packages = ["src", "agent"]
 
 [tool.ruff]
 line-length = 100
@@ -61,4 +65,3 @@ ignore = ["E501"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
-
