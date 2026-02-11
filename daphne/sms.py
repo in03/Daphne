@@ -6,15 +6,14 @@ and sends responses back via Twilio API.
 
 Features:
 - Message queuing for async processing (immediate webhook acknowledgment)
-- Rolling conversation window per phone number for short-term context
+- Marvin Thread per phone number for persistent conversation context
 - Phone number as Graphiti group_id for multi-tenancy
+- Reminder scheduler runs as background task
 """
 
 import asyncio
 import html
 import logging
-import time
-from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import marvin
@@ -22,81 +21,9 @@ from fastapi import FastAPI, Form, Response
 
 from .agent import get_agent
 from .config import settings
+from .reminders import ReminderScheduler
 
 logger = logging.getLogger(__name__)
-
-
-# ============================================================================
-# Conversation Window - rolling short-term memory per user
-# ============================================================================
-
-
-@dataclass
-class WindowMessage:
-    """A message in the conversation window."""
-
-    role: str  # "user" or "assistant"
-    content: str
-    timestamp: float = field(default_factory=time.time)
-
-
-class ConversationWindow:
-    """
-    Rolling window of recent messages per phone number.
-
-    Bridges the gap between user messages and Graphiti ingestion.
-    Allows follow-up questions without requiring full Graphiti retrieval:
-
-        "Add milk to shopping list" -> "Done"
-        ... 2 mins ...
-        "Also add butter" -> "Done" (knows it's the shopping list)
-    """
-
-    def __init__(
-        self,
-        max_messages: int | None = None,
-        max_age_minutes: int | None = None,
-    ):
-        self.max_messages = max_messages or settings.context_window_max_messages
-        self.max_age_minutes = max_age_minutes or settings.context_window_max_age_minutes
-        self._windows: dict[str, list[WindowMessage]] = {}
-
-    def add(self, phone: str, role: str, content: str):
-        """Add a message to the window."""
-        if phone not in self._windows:
-            self._windows[phone] = []
-
-        self._windows[phone].append(WindowMessage(role=role, content=content))
-
-        # Trim to max size
-        self._windows[phone] = self._windows[phone][-self.max_messages :]
-
-    def get_context(self, phone: str) -> str:
-        """Get formatted context string for the LLM prompt."""
-        messages = self._get_recent(phone)
-        if not messages:
-            return ""
-
-        lines = []
-        for msg in messages:
-            label = "User" if msg.role == "user" else "Daphne"
-            lines.append(f"{label}: {msg.content}")
-
-        return "\n".join(lines)
-
-    def _get_recent(self, phone: str) -> list[WindowMessage]:
-        """Get messages within the age window."""
-        if phone not in self._windows:
-            return []
-
-        cutoff = time.time() - (self.max_age_minutes * 60)
-        recent = [m for m in self._windows[phone] if m.timestamp > cutoff]
-        self._windows[phone] = recent
-        return recent
-
-    def clear(self, phone: str):
-        """Clear a user's window."""
-        self._windows.pop(phone, None)
 
 
 # ============================================================================
@@ -121,7 +48,7 @@ class MessageQueue:
         self._workers: list[asyncio.Task] = []
         self._max_workers = max_workers
         self._running = False
-        self._handler: SMSHandler | None = None
+        self._handler: "SMSHandler | None" = None
 
     def set_handler(self, handler: "SMSHandler"):
         self._handler = handler
@@ -180,12 +107,16 @@ class MessageQueue:
 # SMS Handler
 # ============================================================================
 
+
 class SMSHandler:
-    """Processes SMS messages through the Marvin agent."""
+    """Processes SMS messages through the Marvin agent with persistent threads."""
 
     def __init__(self, twilio_client=None):
         self.twilio_client = twilio_client
-        self.conversations = ConversationWindow()
+
+    def get_thread(self, phone_number: str) -> marvin.Thread:
+        """Get or create a persistent Marvin Thread for this phone number."""
+        return marvin.Thread(id=f"sms-{phone_number}")
 
     async def send_sms(self, to: str, body: str, from_number: str | None = None):
         """Send an SMS via Twilio API."""
@@ -213,45 +144,27 @@ class SMSHandler:
         """
         Process an incoming SMS through the Marvin agent.
 
-        1. Add user message to conversation window
-        2. Set SMS context so tools can send intermediate messages
-        3. Build context from recent messages
-        4. Run Marvin agent (tools fire intermediates as they execute)
-        5. Send final response via Twilio
-        6. Add response to conversation window
+        Uses marvin.say_async() with a persistent thread per phone number.
+        The thread maintains conversation history automatically.
         """
         logger.info(f"[{phone_number}] Processing: {message_text[:80]}")
 
-        # Add to conversation window
-        self.conversations.add(phone_number, "user", message_text)
-
-        # Build context from recent conversation
-        context = self.conversations.get_context(phone_number)
         agent = get_agent()
+        thread = self.get_thread(phone_number)
 
         try:
-            # Build the prompt with conversation context
-            if context:
-                prompt = (
-                    f"Continue the conversation. The user's phone number (and memory group) "
-                    f"is {phone_number}.\n\n"
-                    f"Recent conversation:\n{context}\n\n"
-                    f"Respond to the user's latest message."
-                )
-            else:
-                prompt = (
-                    f"The user's phone number (and memory group) is {phone_number}.\n\n"
-                    f"User: {message_text}\n\n"
-                    f"Respond to the user."
-                )
-
-            # Run agent with timeout
-            result = await asyncio.wait_for(
-                asyncio.to_thread(marvin.run, prompt, agents=[agent]),
+            response = await asyncio.wait_for(
+                marvin.say_async(
+                    message_text,
+                    agent=agent,
+                    thread=thread,
+                    instructions=f"The user's phone number is {phone_number}. "
+                    f"Use this as the phone_number parameter for reminders.",
+                ),
                 timeout=120,
             )
 
-            response = str(result) if result else "Hmm, I'm not sure what to say."
+            response = str(response) if response else "Hmm, I'm not sure what to say."
 
         except TimeoutError:
             logger.error(f"[{phone_number}] Agent timed out")
@@ -264,9 +177,6 @@ class SMSHandler:
             else:
                 logger.error(f"[{phone_number}] Error: {e}", exc_info=True)
                 response = "Sorry, something went wrong. Try again?"
-
-        # Add response to conversation window
-        self.conversations.add(phone_number, "assistant", response)
 
         # Send final response via Twilio
         await self.send_sms(
@@ -284,6 +194,7 @@ class SMSHandler:
 
 _message_queue = MessageQueue()
 _handler: SMSHandler | None = None
+_scheduler: ReminderScheduler | None = None
 
 app = FastAPI(
     title="Daphne SMS Webhook",
@@ -294,8 +205,9 @@ app = FastAPI(
 
 @app.on_event("startup")
 async def startup_event():
-    """Start message queue workers on app startup."""
-    global _handler
+    """Start message queue workers and reminder scheduler on app startup."""
+    global _handler, _scheduler
+
     twilio_client = settings.get_twilio_client()
 
     if twilio_client:
@@ -303,15 +215,23 @@ async def startup_event():
     else:
         logger.warning("Twilio credentials not configured - responses will be logged only")
 
+    # Start message queue
     _handler = SMSHandler(twilio_client=twilio_client)
     _message_queue.set_handler(_handler)
     await _message_queue.start()
+
+    # Start reminder scheduler
+    _scheduler = ReminderScheduler(twilio_client=twilio_client)
+    await _scheduler.start()
+
     logger.info("Daphne SMS webhook ready")
 
 
 @app.on_event("shutdown")
 async def shutdown_event():
     await _message_queue.stop()
+    if _scheduler:
+        await _scheduler.stop()
     logger.info("Daphne SMS webhook shutdown")
 
 
@@ -334,9 +254,6 @@ async def handle_twilio_sms(
 
     Queues the message for async processing and returns immediately.
     The actual response is sent via Twilio API after processing.
-
-    Configure in Twilio Console:
-    Phone Numbers > Your Number > Messaging > Webhook URL
     """
     phone_number = From
     message_text = Body.strip()
@@ -346,7 +263,6 @@ async def handle_twilio_sms(
     if not message_text:
         return format_twiml("I didn't catch that. What can I help with?")
 
-    # Queue for async processing - intermediate messages are sent by tools
     await _message_queue.enqueue(
         QueuedMessage(
             phone_number=phone_number,
@@ -394,7 +310,6 @@ def run_server(host: str | None = None, port: int | None = None):
     port = port or settings.sms_webhook_port
 
     logger.info(f"Starting Daphne SMS webhook on {host}:{port}")
-    logger.info(f"Context window: {settings.context_window_max_messages} messages, {settings.context_window_max_age_minutes} min")
     logger.info(f"Graphiti MCP: {settings.graphiti_mcp_url}")
 
     uvicorn.run(app, host=host, port=port)

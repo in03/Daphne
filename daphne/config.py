@@ -44,10 +44,6 @@ class Settings(BaseSettings):
     # Default group ID for single-user mode
     default_group_id: str = Field(default="daphne", description="Default group ID for memories")
 
-    # Conversation window
-    context_window_max_messages: int = Field(default=10, description="Max messages in conversation window")
-    context_window_max_age_minutes: int = Field(default=30, description="Max age of messages in window")
-
     # Twilio (optional - for SMS support)
     twilio_account_sid: str = Field(default="", description="Twilio Account SID")
     twilio_auth_token: str = Field(default="", description="Twilio Auth Token")

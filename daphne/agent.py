@@ -1,15 +1,17 @@
 """Daphne agent powered by Marvin AI with Graphiti memory."""
 
 import json
+from datetime import UTC, datetime
 
 import marvin
 
 from .config import settings  # noqa: F401 - ensures config loads early
 from .graphiti_client import add_memory, search_memory
-
+from .reminders import cancel_reminder as _cancel_reminder
+from .reminders import create_reminder, get_pending_reminders
 
 # Agent instructions
-AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, and recall information.
+AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, recall information, and set reminders.
 
 ## Your Capabilities
 
@@ -27,6 +29,12 @@ AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help
    - Gift ideas for people
    - Preferences and notes about people
 
+4. **Reminders**: Time-based notifications sent via SMS.
+   - "Remind me to call the dentist tomorrow at 9am"
+   - "Set a reminder for Friday at 5pm to pick up the cake"
+   - Users can list and cancel pending reminders
+   - Reminders are delivered as SMS text messages at the scheduled time
+
 ## Behavior Guidelines
 
 - Be conversational and friendly, but concise
@@ -35,11 +43,13 @@ AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help
 - If you don't find something, say so honestly
 - Use the tools - always search before claiming you don't know something
 - For temporal queries ("when did I note that?"), include dates
+- When setting reminders, confirm the time you understood and the content
+- All reminder times should be in AEST (+10:00). If the user doesn't specify a timezone, assume AEST.
 """
 
 
 # ============================================================================
-# Tool functions - these detect SMS context and send intermediates
+# Memory tools
 # ============================================================================
 
 
@@ -80,6 +90,91 @@ async def recall(query: str) -> str:
 
 
 # ============================================================================
+# Reminder tools
+# ============================================================================
+
+
+async def set_reminder(content: str, remind_at_iso: str, phone_number: str = "cli") -> str:
+    """
+    Set a reminder to be delivered at a specific time via SMS.
+
+    Args:
+        content: What to remind about (e.g. "Call the dentist")
+        remind_at_iso: When to send the reminder, as an ISO 8601 datetime string in UTC
+                       (e.g. "2026-02-08T14:00:00+00:00")
+        phone_number: The phone number to send the reminder to.
+                      Use the user's phone number if known from conversation context,
+                      otherwise use "cli" for terminal reminders.
+
+    Returns:
+        Confirmation with reminder details
+    """
+    try:
+        remind_at = datetime.fromisoformat(remind_at_iso)
+        # Ensure UTC
+        if remind_at.tzinfo is None:
+            remind_at = remind_at.replace(tzinfo=UTC)
+    except ValueError:
+        return f"Invalid datetime format: {remind_at_iso}. Use ISO 8601 format."
+
+    if remind_at <= datetime.now(UTC):
+        return "That time is in the past. Please provide a future time."
+
+    result = await create_reminder(
+        phone_number=phone_number,
+        content=content,
+        remind_at=remind_at,
+    )
+
+    return (
+        f"Reminder set! ID: {result['id']}. "
+        f"I'll remind you to '{content}' at {remind_at.strftime('%Y-%m-%d %H:%M UTC')}."
+    )
+
+
+async def list_reminders(phone_number: str = "cli") -> str:
+    """
+    List all pending reminders for a user.
+
+    Args:
+        phone_number: The phone number to list reminders for.
+                      Use the user's phone number if known, otherwise "cli".
+
+    Returns:
+        Formatted list of pending reminders
+    """
+    reminders = await get_pending_reminders(phone_number)
+
+    if not reminders:
+        return "No pending reminders."
+
+    lines = []
+    for r in reminders:
+        lines.append(f"- #{r['id']}: {r['content']} (at {r['remind_at']})")
+
+    return "Pending reminders:\n" + "\n".join(lines)
+
+
+async def cancel_a_reminder(reminder_id: int, phone_number: str = "cli") -> str:
+    """
+    Cancel a pending reminder by its ID.
+
+    Args:
+        reminder_id: The ID of the reminder to cancel
+        phone_number: The phone number the reminder belongs to
+
+    Returns:
+        Confirmation or error message
+    """
+    success = await _cancel_reminder(reminder_id, phone_number)
+
+    if success:
+        return f"Reminder #{reminder_id} cancelled."
+    else:
+        return f"Couldn't cancel reminder #{reminder_id}. It may not exist or is already sent."
+
+
+# ============================================================================
 # Agent creation
 # ============================================================================
 
@@ -89,7 +184,13 @@ def create_agent() -> marvin.Agent:
     return marvin.Agent(
         name="Daphne",
         instructions=AGENT_INSTRUCTIONS,
-        tools=[save_memory, recall],
+        tools=[
+            save_memory,
+            recall,
+            set_reminder,
+            list_reminders,
+            cancel_a_reminder,
+        ],
     )
 
 

@@ -1,5 +1,6 @@
 """Terminal chat interface for Daphne."""
 
+import asyncio
 import sys
 
 import marvin
@@ -9,7 +10,6 @@ from rich.prompt import Prompt
 
 from .agent import get_agent
 from .config import settings
-from .sms import ConversationWindow
 
 console = Console()
 
@@ -27,15 +27,10 @@ def print_welcome():
     console.print()
 
 
-def main():
-    """Entry point for CLI."""
-    if not settings.google_api_key:
-        console.print("[red]Error:[/red] GOOGLE_API_KEY not set. Please add it to your .env file.")
-        sys.exit(1)
-
+async def run_chat():
+    """Async chat loop using Marvin threads."""
     agent = get_agent()
-    window = ConversationWindow()
-    user_id = "cli"
+    thread = marvin.Thread(id="cli")
 
     print_welcome()
 
@@ -45,33 +40,38 @@ def main():
 
             if user_input.lower() in ("quit", "exit", "q"):
                 console.print("[dim]Goodbye![/dim]")
-                raise SystemExit(0)
+                return
 
             if not user_input.strip():
                 continue
 
-            window.add(user_id, "user", user_input)
-            context = window.get_context(user_id)
-
-            prompt = (
-                "Continue the conversation and respond to the user's latest message.\n\n"
-                f"Conversation:\n{context}\n\n"
-                "Respond as Daphne."
+            response = await marvin.say_async(
+                user_input,
+                agent=agent,
+                thread=thread,
             )
 
-            result = marvin.run(prompt, agents=[agent])
-
-            if result:
-                window.add(user_id, "assistant", result)
-                console.print(f"\n[blue]Daphne:[/blue] {result}\n")
+            if response:
+                console.print(f"\n[blue]Daphne:[/blue] {response}\n")
 
         except KeyboardInterrupt:
             console.print("\n[dim]Goodbye![/dim]")
-            raise SystemExit(0)
-        except SystemExit:
-            raise
+            return
         except Exception as e:
             console.print(f"[red]Error:[/red] {e}")
+
+
+def main():
+    """Entry point for CLI."""
+    if not settings.google_api_key:
+        console.print("[red]Error:[/red] GOOGLE_API_KEY not set. Please add it to your .env file.")
+        sys.exit(1)
+
+    try:
+        asyncio.run(run_chat())
+    except KeyboardInterrupt:
+        pass
+    sys.exit(0)
 
 
 if __name__ == "__main__":

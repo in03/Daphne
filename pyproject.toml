@@ -21,6 +21,8 @@ dependencies = [
     "pydantic-settings>=2.0.0",
     # Rich terminal output
     "rich>=13.0.0",
+    # SQLite async (for reminders)
+    "aiosqlite>=0.20.0",
     # Timezone data for Windows
     "tzdata>=2024.1",
 ]
