@@ -1,40 +1,42 @@
 [project]
 name = "daphne"
-version = "0.3.0"
-description = "Personal Knowledge Graph Agent powered by Google ADK, Gemini, and Graphiti"
+version = "0.4.0"
+description = "Personal Knowledge Assistant powered by Marvin AI and Graphiti"
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 authors = [{ name = "Your Name", email = "you@example.com" }]
-keywords = ["pkms", "knowledge-management", "adk", "gemini", "ai", "graphiti", "knowledge-graph"]
+keywords = ["pkms", "knowledge-management", "marvin", "gemini", "ai", "graphiti", "knowledge-graph"]
 
 dependencies = [
-    # Google Agent Development Kit
-    "google-adk>=1.0.0",
-    # HTTP client for Graphiti MCP server
-    "httpx>=0.27.0",
-    # Event loop nesting support (for ADK web server compatibility)
-    "nest-asyncio>=1.6.0",
+    # Marvin AI framework (simple, Pythonic agents)
+    "marvin>=3.0.0",
+    # Pydantic AI Google support (for Gemini)
+    "pydantic-ai-slim[google]>=0.2.0",
+    # MCP client (for calling Graphiti MCP server)
+    "mcp>=1.0.0",
     # Environment and config
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
     "pydantic-settings>=2.0.0",
+    # Rich terminal output
+    "rich>=13.0.0",
+    # Timezone data for Windows
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]
-# Direct Graphiti integration (alternative to MCP server)
-graphiti = [
-    "graphiti-core[falkordb,google-genai]>=0.5.0",
-]
-# Legacy ElevenLabs/Twilio/Neo4j integration
-legacy = [
-    "neo4j>=5.0.0",
-    "elevenlabs>=1.0.0",
-    "twilio>=9.9.1",
-    "fastmcp>=0.4.0",
+# Twilio SMS support
+twilio = [
+    "twilio>=9.0.0",
     "fastapi>=0.109.0",
     "uvicorn>=0.27.0",
-    "apscheduler>=3.10.0",
+]
+# Legacy ADK integration
+adk = [
+    "google-adk>=1.0.0",
+    "httpx>=0.27.0",
+    "nest-asyncio>=1.6.0",
 ]
 dev = [
     "pytest>=8.0.0",
@@ -43,16 +45,17 @@ dev = [
 ]
 
 [project.scripts]
-# Legacy commands (ElevenLabs-based)
-daphne-legacy = "src.main:cli"
-daphne-webhooks = "src.webhooks:run_webhook_server"
+# Terminal chat interface
+daphne = "daphne.cli:main"
+# Twilio SMS server (optional)
+daphne-sms = "daphne.sms:run_server"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src", "agent"]
+packages = ["daphne"]
 
 [tool.ruff]
 line-length = 100
