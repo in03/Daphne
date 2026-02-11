@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <meta name="theme-color" content="#111">
+  <title>Daphne</title>
+  <link rel="manifest" href="/manifest.json">
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html { -webkit-text-size-adjust: 100%; height: 100%; }
+    body {
+      margin: 0;
+      min-height: 100%;
+      font-family: ui-monospace, "Cascadia Mono", "Source Code Pro", Menlo, monospace;
+      font-size: 15px;
+      line-height: 1.5;
+      background: #111;
+      color: #ddd;
+      display: flex;
+      flex-direction: column;
+    }
+    main { flex: 1; display: flex; flex-direction: column; min-height: 0; }
+    #login {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 1.5rem;
+      max-width: 24rem;
+      margin: 0 auto;
+      width: 100%;
+    }
+    #login h1 { font-size: 1.25rem; font-weight: 400; margin: 0 0 1rem; color: #fff; }
+    #login input {
+      width: 100%;
+      padding: 0.875rem 1rem;
+      margin-bottom: 1rem;
+      font: inherit;
+      font-size: 1rem;
+      border: 2px solid #333;
+      background: #1a1a1a;
+      color: #ddd;
+      -webkit-appearance: none;
+    }
+    #login input:focus { outline: none; border-color: #555; }
+    #login input::placeholder { color: #666; }
+    #login button {
+      width: 100%;
+      padding: 0.875rem 1rem;
+      font: inherit;
+      font-size: 1rem;
+      border: 2px solid #ddd;
+      background: #111;
+      color: #ddd;
+      cursor: pointer;
+    }
+    #login button:hover { background: #222; }
+    #login button:active { background: #333; }
+    #login .error { color: #c44; margin-bottom: 1rem; font-size: 0.9rem; }
+
+    #chat { display: none; flex: 1; flex-direction: column; }
+    #chat.visible { display: flex; }
+    #messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 1rem;
+      -webkit-overflow-scrolling: touch;
+    }
+    .msg {
+      margin-bottom: 1rem;
+      padding: 0.75rem 1rem;
+      max-width: 90%;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user {
+      margin-left: auto;
+      background: #333;
+      border: 1px solid #444;
+    }
+    .msg.agent {
+      background: #1a1a1a;
+      border: 1px solid #333;
+    }
+    .msg .meta { font-size: 0.75rem; color: #666; margin-bottom: 0.25rem; }
+    #input-area {
+      padding: 0.75rem 1rem;
+      padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+      border-top: 1px solid #222;
+      background: #111;
+    }
+    #input-row { display: flex; gap: 0.5rem; }
+    #input {
+      flex: 1;
+      padding: 0.875rem 1rem;
+      font: inherit;
+      font-size: 1rem;
+      border: 2px solid #333;
+      background: #1a1a1a;
+      color: #ddd;
+      -webkit-appearance: none;
+      min-height: 48px;
+    }
+    #input:focus { outline: none; border-color: #555; }
+    #send {
+      padding: 0.875rem 1.25rem;
+      font: inherit;
+      font-size: 1rem;
+      border: 2px solid #ddd;
+      background: #111;
+      color: #ddd;
+      cursor: pointer;
+      min-height: 48px;
+    }
+    #send:hover { background: #222; }
+    #send:disabled { opacity: 0.5; cursor: not-allowed; }
+    #phone-display { font-size: 0.8rem; color: #666; padding: 0.5rem 1rem; }
+    #logout { color: #888; text-decoration: none; font-size: 0.8rem; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="login">
+      <h1>Daphne</h1>
+      <p id="login-error" class="error" style="display:none"></p>
+      <input type="tel" id="phone" placeholder="+1234567890" autocomplete="tel" inputmode="tel">
+      <button type="button" id="login-btn">Enter</button>
+    </div>
+    <div id="chat">
+      <div id="phone-display"></div>
+      <div id="messages"></div>
+      <div id="input-area">
+        <div id="input-row">
+          <input type="text" id="input" placeholder="Message..." autocomplete="off" enterkeyhint="send">
+          <button type="button" id="send">Send</button>
+        </div>
+      </div>
+    </div>
+  </main>
+  <script>
+    const LS_KEY = 'daphne_auth';
+    function getAuth() {
+      try {
+        const s = localStorage.getItem(LS_KEY);
+        return s ? JSON.parse(s) : null;
+      } catch { return null; }
+    }
+    function setAuth(obj) {
+      localStorage.setItem(LS_KEY, JSON.stringify(obj));
+    }
+    function clearAuth() {
+      localStorage.removeItem(LS_KEY);
+    }
+
+    const loginEl = document.getElementById('login');
+    const chatEl = document.getElementById('chat');
+    const phoneEl = document.getElementById('phone');
+    const loginBtn = document.getElementById('login-btn');
+    const loginError = document.getElementById('login-error');
+    const messagesEl = document.getElementById('messages');
+    const inputEl = document.getElementById('input');
+    const sendBtn = document.getElementById('send');
+    const phoneDisplay = document.getElementById('phone-display');
+
+    function showLogin() {
+      loginEl.style.display = 'flex';
+      chatEl.classList.remove('visible');
+    }
+    function showChat() {
+      const auth = getAuth();
+      if (!auth) return showLogin();
+      loginEl.style.display = 'none';
+      chatEl.classList.add('visible');
+      phoneDisplay.textContent = auth.phone + ' · ';
+      phoneDisplay.innerHTML += '<a href="#" id="logout">logout</a>';
+      document.getElementById('logout').onclick = (e) => {
+        e.preventDefault();
+        clearAuth();
+        showLogin();
+      };
+    }
+
+    loginBtn.onclick = async () => {
+      const phone = phoneEl.value.trim();
+      if (!phone) return;
+      loginError.style.display = 'none';
+      loginBtn.disabled = true;
+      try {
+        const r = await fetch('/auth', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: phone.startsWith('+') ? phone : '+' + phone })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.detail || 'Auth failed');
+        setAuth({ token: data.token, phone: data.phone });
+        showChat();
+      } catch (e) {
+        loginError.textContent = e.message || 'Failed';
+        loginError.style.display = 'block';
+      } finally {
+        loginBtn.disabled = false;
+      }
+    };
+    phoneEl.onkeydown = (e) => { if (e.key === 'Enter') loginBtn.click(); };
+
+    function addMsg(text, role) {
+      const div = document.createElement('div');
+      div.className = 'msg ' + role;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = role === 'user' ? 'You' : 'Daphne';
+      div.appendChild(meta);
+      div.appendChild(document.createTextNode(text));
+      messagesEl.appendChild(div);
+      messagesEl.scrollTop = messagesEl.scrollHeight;
+    }
+
+    sendBtn.onclick = async () => {
+      const msg = inputEl.value.trim();
+      if (!msg) return;
+      const auth = getAuth();
+      if (!auth) return showLogin();
+
+      addMsg(msg, 'user');
+      inputEl.value = '';
+      sendBtn.disabled = true;
+
+      try {
+        const r = await fetch('/chat', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + auth.token
+          },
+          body: JSON.stringify({ message: msg })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.detail || 'Failed');
+        addMsg(data.response, 'agent');
+      } catch (e) {
+        addMsg('Error: ' + (e.message || 'Request failed'), 'agent');
+      } finally {
+        sendBtn.disabled = false;
+        inputEl.focus();
+      }
+    };
+    inputEl.onkeydown = (e) => {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        sendBtn.click();
+      }
+    };
+
+    if (getAuth()) showChat();
+    else showLogin();
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  </script>
+</body>
+</html>

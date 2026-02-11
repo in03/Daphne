@@ -9,21 +9,69 @@ Features:
 - Marvin Thread per phone number for persistent conversation context
 - Phone number as Graphiti group_id for multi-tenancy
 - Reminder scheduler runs as background task
+- Web chat frontend (brutalist, mobile-friendly) with token auth
 """
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import html
+import json
 import logging
+from datetime import UTC, datetime, timezone, timedelta
+from pathlib import Path
+from time import time
 from typing import NamedTuple
 
 import marvin
-from fastapi import FastAPI, Form, Response
+from fastapi import FastAPI, Form, HTTPException, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from .agent import get_agent
 from .config import settings
 from .reminders import ReminderScheduler
 
 logger = logging.getLogger(__name__)
+
+# Token validity: 30 days
+TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
+
+
+def _make_token(phone: str) -> str:
+    """Create signed token embedding phone number."""
+    exp = int(time()) + TOKEN_EXPIRY_SECONDS
+    payload = f"{phone}|{exp}"
+    sig = hmac.new(
+        settings.chat_auth_secret.encode(),
+        payload.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    data = base64.urlsafe_b64encode(json.dumps({"phone": phone, "exp": exp}).encode()).decode()
+    return f"{data}.{sig}"
+
+
+def _verify_token(token: str) -> str | None:
+    """Verify token and return phone number, or None if invalid."""
+    try:
+        data, sig = token.rsplit(".", 1)
+        payload = json.loads(base64.urlsafe_b64decode(data + "==").decode())
+        phone = payload.get("phone")
+        exp = payload.get("exp")
+        if not phone or not exp:
+            return None
+        if exp < time():
+            return None
+        expected = hmac.new(
+            settings.chat_auth_secret.encode(),
+            f"{phone}|{exp}".encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        return phone if hmac.compare_digest(sig, expected) else None
+    except Exception:
+        return None
 
 
 # ============================================================================
@@ -135,6 +183,49 @@ class SMSHandler:
         except Exception as e:
             logger.error(f"Failed to send SMS to {to}: {e}")
 
+    async def get_response(self, phone_number: str, message_text: str) -> str:
+        """
+        Process a message through the Marvin agent and return the response.
+
+        Same logic as process_message but returns text instead of sending SMS.
+        """
+        logger.info(f"[{phone_number}] Chat: {message_text[:80]}")
+
+        agent = get_agent()
+        thread = self.get_thread(phone_number)
+
+        try:
+            now_utc = datetime.now(UTC)
+            now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
+            response = await asyncio.wait_for(
+                marvin.say_async(
+                    message_text,
+                    agent=agent,
+                    thread=thread,
+                    instructions=(
+                        f"The user's phone number is {phone_number}. "
+                        f"Use this as the phone_number parameter for reminders.\n"
+                        f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
+                        f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
+                    ),
+                ),
+                timeout=120,
+            )
+
+            return str(response) if response else "Hmm, I'm not sure what to say."
+
+        except TimeoutError:
+            logger.error(f"[{phone_number}] Agent timed out")
+            return "Sorry, that took too long. Try again?"
+        except Exception as e:
+            error_str = str(e)
+            if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
+                logger.warning(f"[{phone_number}] Rate limited: {error_str}")
+                return "I'm a bit busy right now. Try again in a minute!"
+            else:
+                logger.error(f"[{phone_number}] Error: {e}", exc_info=True)
+                return "Sorry, something went wrong. Try again?"
+
     async def process_message(
         self,
         phone_number: str,
@@ -147,36 +238,7 @@ class SMSHandler:
         Uses marvin.say_async() with a persistent thread per phone number.
         The thread maintains conversation history automatically.
         """
-        logger.info(f"[{phone_number}] Processing: {message_text[:80]}")
-
-        agent = get_agent()
-        thread = self.get_thread(phone_number)
-
-        try:
-            response = await asyncio.wait_for(
-                marvin.say_async(
-                    message_text,
-                    agent=agent,
-                    thread=thread,
-                    instructions=f"The user's phone number is {phone_number}. "
-                    f"Use this as the phone_number parameter for reminders.",
-                ),
-                timeout=120,
-            )
-
-            response = str(response) if response else "Hmm, I'm not sure what to say."
-
-        except TimeoutError:
-            logger.error(f"[{phone_number}] Agent timed out")
-            response = "Sorry, that took too long. Try again?"
-        except Exception as e:
-            error_str = str(e)
-            if "429" in error_str or "RESOURCE_EXHAUSTED" in error_str:
-                logger.warning(f"[{phone_number}] Rate limited: {error_str}")
-                response = "I'm a bit busy right now. Try again in a minute!"
-            else:
-                logger.error(f"[{phone_number}] Error: {e}", exc_info=True)
-                response = "Sorry, something went wrong. Try again?"
+        response = await self.get_response(phone_number, message_text)
 
         # Send final response via Twilio
         await self.send_sms(
@@ -240,6 +302,104 @@ def format_twiml(message: str) -> Response:
     safe = html.escape(message)
     twiml = f'<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n    <Message>{safe}</Message>\n</Response>'
     return Response(content=twiml, media_type="application/xml")
+
+
+# ============================================================================
+# Chat frontend API
+# ============================================================================
+
+
+class AuthRequest(BaseModel):
+    phone: str
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+@app.post("/auth")
+async def chat_auth(req: AuthRequest) -> dict:
+    """
+    Exchange phone number for an auth token.
+    Phone must be on the CHAT_ALLOWED_PHONES whitelist.
+    """
+    phone = req.phone.strip()
+    if not phone:
+        raise HTTPException(400, "Phone number required")
+    # Normalize: accept with or without +
+    if not phone.startswith("+"):
+        phone = "+" + phone
+    if not settings.is_phone_allowed(phone):
+        raise HTTPException(403, "Phone number not authorized")
+    token = _make_token(phone)
+    return {"token": token, "phone": phone}
+
+
+@app.post("/chat")
+async def chat_message(req: ChatRequest, request: Request) -> dict:
+    """
+    Send a message to the agent. Requires Authorization: Bearer <token>.
+    """
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "Missing or invalid Authorization header")
+    token = auth[7:].strip()
+    phone = _verify_token(token)
+    if not phone:
+        raise HTTPException(401, "Invalid or expired token")
+
+    if not req.message.strip():
+        raise HTTPException(400, "Message cannot be empty")
+
+    if _handler is None:
+        raise HTTPException(503, "Service not ready")
+
+    response = await _handler.get_response(phone, req.message.strip())
+    return {"response": response}
+
+
+# ============================================================================
+# Static files and PWA
+# ============================================================================
+
+_STATIC_DIR = Path(__file__).parent / "static"
+if _STATIC_DIR.exists():
+    app.mount("/static", StaticFiles(directory=_STATIC_DIR), name="static")
+
+
+@app.get("/")
+async def index():
+    """Serve the chat frontend."""
+    index_path = _STATIC_DIR / "index.html"
+    if index_path.exists():
+        return FileResponse(index_path)
+    return Response(
+        content='<p>Chat frontend not found. Run with static files in daphne/static/</p>',
+        status_code=404,
+    )
+
+
+@app.get("/manifest.json")
+async def manifest():
+    """PWA manifest for Add to Home Screen."""
+    manifest_path = _STATIC_DIR / "manifest.json"
+    if manifest_path.exists():
+        return FileResponse(manifest_path, media_type="application/manifest+json")
+    return Response(status_code=404)
+
+
+@app.get("/sw.js")
+async def service_worker():
+    """Minimal service worker for PWA installability."""
+    sw_path = _STATIC_DIR / "sw.js"
+    if sw_path.exists():
+        return FileResponse(sw_path, media_type="application/javascript")
+    return Response(status_code=404)
+
+
+# ============================================================================
+# Twilio webhooks
+# ============================================================================
 
 
 @app.post("/webhooks/twilio/sms")

@@ -7,6 +7,8 @@ No external dependencies beyond aiosqlite and Twilio.
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -33,17 +35,21 @@ class ReminderStatus(str, Enum):
 # ============================================================================
 
 
-async def _get_db() -> aiosqlite.Connection:
-    """Get a database connection."""
+@asynccontextmanager
+async def _get_db() -> AsyncIterator[aiosqlite.Connection]:
+    """Get a database connection as an async context manager."""
     db = await aiosqlite.connect(DB_PATH)
     db.row_factory = aiosqlite.Row
     await db.execute("PRAGMA journal_mode=WAL")
-    return db
+    try:
+        yield db
+    finally:
+        await db.close()
 
 
 async def init_db():
     """Create the reminders table if it doesn't exist."""
-    async with await _get_db() as db:
+    async with _get_db() as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS reminders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +82,7 @@ async def create_reminder(phone_number: str, content: str, remind_at: datetime) 
     Returns:
         Dict with the created reminder details
     """
-    async with await _get_db() as db:
+    async with _get_db() as db:
         cursor = await db.execute(
             "INSERT INTO reminders (phone_number, content, remind_at) VALUES (?, ?, ?)",
             (phone_number, content, remind_at.isoformat()),
@@ -96,7 +102,7 @@ async def create_reminder(phone_number: str, content: str, remind_at: datetime) 
 
 async def get_pending_reminders(phone_number: str | None = None) -> list[dict]:
     """Get pending reminders, optionally filtered by phone number."""
-    async with await _get_db() as db:
+    async with _get_db() as db:
         if phone_number:
             cursor = await db.execute(
                 "SELECT * FROM reminders WHERE status = ? AND phone_number = ? ORDER BY remind_at",
@@ -114,7 +120,7 @@ async def get_pending_reminders(phone_number: str | None = None) -> list[dict]:
 async def get_due_reminders() -> list[dict]:
     """Get all reminders that are due now."""
     now = datetime.now(UTC).isoformat()
-    async with await _get_db() as db:
+    async with _get_db() as db:
         cursor = await db.execute(
             "SELECT * FROM reminders WHERE status = ? AND remind_at <= ?",
             (ReminderStatus.PENDING.value, now),
@@ -125,7 +131,7 @@ async def get_due_reminders() -> list[dict]:
 
 async def mark_sent(reminder_id: int):
     """Mark a reminder as sent."""
-    async with await _get_db() as db:
+    async with _get_db() as db:
         await db.execute(
             "UPDATE reminders SET status = ?, sent_at = datetime('now') WHERE id = ?",
             (ReminderStatus.SENT.value, reminder_id),
@@ -135,7 +141,7 @@ async def mark_sent(reminder_id: int):
 
 async def mark_failed(reminder_id: int, error: str):
     """Mark a reminder as failed."""
-    async with await _get_db() as db:
+    async with _get_db() as db:
         await db.execute(
             "UPDATE reminders SET status = ?, error = ? WHERE id = ?",
             (ReminderStatus.FAILED.value, error, reminder_id),
@@ -149,7 +155,7 @@ async def cancel_reminder(reminder_id: int, phone_number: str) -> bool:
 
     Returns True if the reminder was found and cancelled.
     """
-    async with await _get_db() as db:
+    async with _get_db() as db:
         cursor = await db.execute(
             "UPDATE reminders SET status = ? WHERE id = ? AND phone_number = ? AND status = ?",
             (ReminderStatus.CANCELLED.value, reminder_id, phone_number, ReminderStatus.PENDING.value),

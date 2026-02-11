@@ -53,6 +53,26 @@ class Settings(BaseSettings):
     sms_webhook_host: str = Field(default="0.0.0.0", description="SMS webhook server host")
     sms_webhook_port: int = Field(default=8080, description="SMS webhook server port")
 
+    # Chat frontend auth (token signing secret - set for production)
+    chat_auth_secret: str = Field(
+        default="dev-secret-change-in-production",
+        description="Secret for signing chat auth tokens",
+    )
+
+    # Comma-separated phone numbers allowed to use the chat frontend
+    # e.g. "+61412345678,+61498765432"
+    chat_allowed_phones: str = Field(
+        default="",
+        description="Comma-separated whitelist of phone numbers for chat auth",
+    )
+
+    def is_phone_allowed(self, phone: str) -> bool:
+        """Check if a phone number is on the whitelist. Empty whitelist = allow all."""
+        if not self.chat_allowed_phones.strip():
+            return True
+        allowed = [p.strip() for p in self.chat_allowed_phones.split(",") if p.strip()]
+        return phone in allowed
+
     def get_twilio_client(self):
         """Get a Twilio client if credentials are configured."""
         if not self.twilio_account_sid or not self.twilio_auth_token:
