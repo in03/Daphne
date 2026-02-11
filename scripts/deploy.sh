@@ -1,53 +1,42 @@
 #!/bin/bash
-# Simple deployment script for Daphne
-# Usage: ./scripts/deploy.sh [restart|stop|start|status]
+# Simple deployment helper for Daphne
+# Usage: ./scripts/deploy.sh [restart|stop|start|status|logs]
 
 set -e
 
-APP_DIR="/home/daphne/daphne"
-SERVICES=("daphne-mcp.service" "daphne-webhooks.service")
+APP_DIR="/opt/daphne"
+SERVICE="daphne.service"
 
 case "${1:-restart}" in
     restart)
-        echo "Restarting Daphne services..."
+        echo "Restarting Daphne..."
         cd "$APP_DIR"
-        git pull
-        # Install/update dependencies if needed
-        if command -v uv &> /dev/null; then
-            uv sync
-        else
-            source .venv/bin/activate 2>/dev/null || python3 -m venv .venv
-            source .venv/bin/activate
-            pip install -e . --quiet
-        fi
-        systemctl restart "${SERVICES[@]}"
-        echo "Services restarted"
+        git pull 2>/dev/null || true
+        uv sync --extra twilio
+        systemctl restart "$SERVICE"
+        echo "Service restarted"
         ;;
     start)
-        echo "Starting Daphne services..."
-        systemctl start "${SERVICES[@]}"
+        echo "Starting Daphne..."
+        systemctl start "$SERVICE"
         ;;
     stop)
-        echo "Stopping Daphne services..."
-        systemctl stop "${SERVICES[@]}"
+        echo "Stopping Daphne..."
+        systemctl stop "$SERVICE"
         ;;
     status)
-        echo "Daphne services status:"
-        for service in "${SERVICES[@]}"; do
-            systemctl status "$service" --no-pager -l || true
-        done
+        systemctl status "$SERVICE" --no-pager -l || true
         ;;
     logs)
-        service="${2:-daphne-mcp.service}"
-        journalctl -u "$service" -f
+        journalctl -u "$SERVICE" -f
         ;;
     *)
-        echo "Usage: $0 [restart|start|stop|status|logs [service]]"
-        echo "  restart - Pull latest code and restart services (default)"
-        echo "  start   - Start services"
-        echo "  stop    - Stop services"
+        echo "Usage: $0 [restart|start|stop|status|logs]"
+        echo "  restart - Pull latest code and restart (default)"
+        echo "  start   - Start service"
+        echo "  stop    - Stop service"
         echo "  status  - Show service status"
-        echo "  logs    - Follow logs (optionally specify service name)"
+        echo "  logs    - Follow logs"
         exit 1
         ;;
 esac

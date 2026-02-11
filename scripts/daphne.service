@@ -1,16 +1,14 @@
 [Unit]
-Description=Daphne MCP Server and Scheduler
-After=network.target neo4j.service
-Wants=neo4j.service
+Description=Daphne SMS + Chat Server
+After=network.target
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=/opt/daphne
 Environment="PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="DAPHNE_NO_RELOAD=1"
 EnvironmentFile=/opt/daphne/.env
-ExecStart=/root/.local/bin/uv run daphne
+ExecStart=/root/.local/bin/uv run daphne-sms
 Restart=always
 RestartSec=5
 StandardOutput=journal

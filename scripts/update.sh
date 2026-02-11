@@ -1,7 +1,6 @@
 #!/bin/bash
 # Daphne Update Script
-# Run with: bash scripts/update.sh
-# Or from server: bash /root/daphne/scripts/update.sh
+# Run with: sudo bash scripts/update.sh
 
 set -e
 
@@ -20,7 +19,7 @@ fi
 
 # Copy source files (preserves .env)
 echo "Copying source files..."
-cp -r "$PROJECT_DIR/src" "$INSTALL_DIR/"
+cp -r "$PROJECT_DIR/daphne" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/pyproject.toml" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
@@ -28,12 +27,16 @@ cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
 # Sync dependencies
 echo "Syncing dependencies..."
 cd "$INSTALL_DIR"
-uv sync
+uv sync --extra twilio
 
-# Restart services
-echo "Restarting services..."
-systemctl restart daphne daphne-webhooks
+# Update service file
+cp "$SCRIPT_DIR/daphne.service" /etc/systemd/system/
+systemctl daemon-reload
+
+# Restart service
+echo "Restarting service..."
+systemctl restart daphne
 
 echo ""
 echo "=== Update Complete ==="
-systemctl status daphne daphne-webhooks --no-pager
+systemctl status daphne --no-pager

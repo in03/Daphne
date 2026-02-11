@@ -1,13 +1,35 @@
 # Deployment Guide
 
-This guide covers deploying Daphne to a Linux server with systemd services.
+Deploy Daphne to a Linux server (or Proxmox LXC) with a single systemd service.
 
-## Overview
+## Architecture
 
-- **Two Services**: MCP server + Webhook server
-- **Neo4j**: Graph database (can be local or remote)
-- **Systemd**: Process management, auto-restart, logging
-- **Install Script**: Automates most setup
+One service (`daphne-sms`) runs everything:
+- **Web chat** frontend (brutalist, mobile PWA)
+- **Twilio SMS** webhooks
+- **Reminder scheduler** (SQLite-backed, dispatches via Marvin + Twilio)
+
+External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on same host).
+
+```
+┌──────────────────────────────────────────┐
+│  daphne.service (port 8080)              │
+│                                          │
+│  ├── GET /          → chat frontend      │
+│  ├── POST /auth     → phone auth         │
+│  ├── POST /chat     → agent conversation │
+│  ├── POST /webhooks/twilio/sms           │
+│  └── reminder scheduler (background)     │
+│                                          │
+│  SQLite: reminders.db                    │
+└──────────────┬───────────────────────────┘
+               │
+               ▼
+┌──────────────────────────────────────────┐
+│  Graphiti MCP Server (port 8082)         │
+│  (Docker or standalone)                  │
+└──────────────────────────────────────────┘
+```
 
 ## Quick Start
 
@@ -22,51 +44,32 @@ sudo ./scripts/install-service.sh
 # Edit configuration
 sudo nano /opt/daphne/.env
 
-# Start services
-sudo systemctl start daphne daphne-webhooks
+# Start service
+sudo systemctl start daphne
 
 # Enable on boot
-sudo systemctl enable daphne daphne-webhooks
+sudo systemctl enable daphne
 ```
 
 ## Prerequisites
 
-### Neo4j
+### Graphiti MCP Server
 
-Daphne requires a Neo4j database. Options:
+Daphne uses Graphiti for knowledge graph memory. See the `docker/` folder for a ready-made Docker Compose setup, or run it separately.
 
-**Option 1: Local Neo4j (recommended for self-hosting)**
-
-```bash
-# Ubuntu/Debian
-wget -O - https://debian.neo4j.com/neotechnology.gpg.key | sudo apt-key add -
-echo 'deb https://debian.neo4j.com stable latest' | sudo tee /etc/apt/sources.list.d/neo4j.list
-sudo apt update
-sudo apt install neo4j
-
-# Start and enable
-sudo systemctl start neo4j
-sudo systemctl enable neo4j
-
-# Set password (default user: neo4j)
-cypher-shell -u neo4j -p neo4j
-# You'll be prompted to change the password
+The key config variable:
+```
+GRAPHITI_MCP_URL=http://localhost:8082/mcp
 ```
 
-**Option 2: Neo4j Aura (managed cloud)**
+### Google AI API Key
 
-1. Create free account at https://neo4j.com/cloud/aura/
-2. Create a database
-3. Use the connection URI in your `.env`
+Required for Marvin/Gemini:
+```
+GOOGLE_API_KEY=your_key_here
+```
 
-### ElevenLabs
-
-1. Create account at https://elevenlabs.io
-2. Create a Conversational AI agent
-3. Get API key and Agent ID
-4. Configure MCP server URL in agent settings
-
-### Twilio (for SMS)
+### Twilio (optional, for SMS)
 
 1. Create account at https://www.twilio.com
 2. Get a phone number
@@ -74,272 +77,135 @@ cypher-shell -u neo4j -p neo4j
 
 ## Manual Installation
 
-If you prefer not to use the install script:
-
-### 1. Create Service User
+### 1. Copy Files
 
 ```bash
-sudo useradd --system --no-create-home --shell /bin/false daphne
 sudo mkdir -p /opt/daphne
+sudo cp -r daphne pyproject.toml uv.lock README.md /opt/daphne/
 ```
 
-### 2. Copy Files
-
-```bash
-sudo cp -r src pyproject.toml uv.lock /opt/daphne/
-```
-
-### 3. Create Virtual Environment
+### 2. Install Dependencies
 
 ```bash
 cd /opt/daphne
 
-# Using uv (recommended)
+# Install uv if needed
 curl -LsSf https://astral.sh/uv/install.sh | sh
-uv venv .venv
-uv pip install -e .
 
-# Or using pip
-python3 -m venv .venv
-.venv/bin/pip install -e .
+# Sync (includes Twilio/FastAPI extras)
+uv sync --extra twilio
 ```
 
-### 4. Create Configuration
+### 3. Configure
 
 ```bash
 sudo nano /opt/daphne/.env
 ```
 
-Required variables:
+Required:
 ```bash
-# ElevenLabs
-ELEVENLABS_API_KEY=your_api_key
-ELEVENLABS_AGENT_ID=your_agent_id
+GOOGLE_API_KEY=your_google_api_key
+GRAPHITI_MCP_URL=http://localhost:8082/mcp
 
-# Neo4j
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=your_password
-NEO4J_DATABASE=neo4j
-
-# Servers
-MCP_SERVER_HOST=0.0.0.0
-MCP_SERVER_PORT=8000
-WEBHOOK_HOST=0.0.0.0
-WEBHOOK_PORT=8001
-
-# Twilio (optional)
-TWILIO_ACCOUNT_SID=your_sid
-TWILIO_AUTH_TOKEN=your_token
-TWILIO_PHONE_NUMBER=+1234567890
+# Server
+SMS_WEBHOOK_HOST=0.0.0.0
+SMS_WEBHOOK_PORT=8080
 ```
 
-### 5. Install Systemd Services
+Optional:
+```bash
+# Twilio SMS
+TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxx
+TWILIO_AUTH_TOKEN=your_auth_token
+TWILIO_PHONE_NUMBER=+1234567890
+
+# Chat frontend auth
+CHAT_AUTH_SECRET=a-long-random-string
+CHAT_ALLOWED_PHONES=+61412345678,+61498765432
+```
+
+### 4. Install Systemd Service
 
 ```bash
 sudo cp scripts/daphne.service /etc/systemd/system/
-sudo cp scripts/daphne-webhooks.service /etc/systemd/system/
 sudo systemctl daemon-reload
-```
-
-### 6. Set Permissions
-
-```bash
-sudo chown -R daphne:daphne /opt/daphne
 ```
 
 ## Service Management
 
-### Start/Stop
-
 ```bash
-# Start
+# Start / stop / restart
 sudo systemctl start daphne
-sudo systemctl start daphne-webhooks
-
-# Stop
 sudo systemctl stop daphne
-sudo systemctl stop daphne-webhooks
+sudo systemctl restart daphne
 
-# Restart
-sudo systemctl restart daphne daphne-webhooks
-```
+# Enable on boot
+sudo systemctl enable daphne
 
-### Enable on Boot
-
-```bash
-sudo systemctl enable daphne daphne-webhooks
-```
-
-### Check Status
-
-```bash
+# Status
 sudo systemctl status daphne
-sudo systemctl status daphne-webhooks
-```
 
-### View Logs
-
-```bash
-# Follow logs
+# Logs (follow)
 sudo journalctl -u daphne -f
-sudo journalctl -u daphne-webhooks -f
 
 # Last 100 lines
 sudo journalctl -u daphne -n 100
+```
 
-# Since last boot
-sudo journalctl -u daphne -b
-
-# Both services
-sudo journalctl -u daphne -u daphne-webhooks -f
+Or use the helper script:
+```bash
+sudo ./scripts/deploy.sh status
+sudo ./scripts/deploy.sh logs
+sudo ./scripts/deploy.sh restart
 ```
 
 ## Updating
 
 ```bash
-cd /path/to/daphne-repo
-git pull
-
-# Re-run installer to update files
-sudo ./scripts/install-service.sh
-
-# Or manually copy and restart
-sudo cp -r src /opt/daphne/
-sudo systemctl restart daphne daphne-webhooks
+sudo ./scripts/update.sh
 ```
 
-## Network Configuration
+This pulls latest code, copies files (preserving `.env`), syncs deps, and restarts.
 
-### Ports
+## Network
 
 | Service | Default Port | Purpose |
-|---------|--------------|---------|
-| daphne | 8000 | MCP server (for ElevenLabs agent) |
-| daphne-webhooks | 8001 | Webhook server (Twilio SMS, ElevenLabs callbacks) |
-| neo4j | 7687 | Bolt protocol |
-| neo4j | 7474 | HTTP (browser UI) |
-
-### Firewall
-
-```bash
-# Using ufw
-sudo ufw allow 8000/tcp  # MCP server
-sudo ufw allow 8001/tcp  # Webhook server
-
-# Neo4j (if remote access needed)
-sudo ufw allow 7687/tcp
-sudo ufw allow 7474/tcp
-```
+|---------|-------------|---------|
+| daphne  | 8080        | Chat frontend + Twilio webhooks + API |
 
 ### Reverse Proxy (Nginx)
 
 ```nginx
-# /etc/nginx/sites-available/daphne
 server {
     listen 80;
     server_name daphne.yourdomain.com;
 
-    # Webhook server (Twilio, ElevenLabs callbacks)
-    location /webhooks {
-        proxy_pass http://localhost:8001;
+    location / {
+        proxy_pass http://localhost:8080;
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
     }
-
-    # MCP server (ElevenLabs agent connection)
-    location /mcp {
-        proxy_pass http://localhost:8000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }
-    
-    # Admin dashboard
-    location /admin {
-        proxy_pass http://localhost:8001;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }
 }
 ```
 
-Enable with SSL:
+Add SSL:
 ```bash
-sudo ln -s /etc/nginx/sites-available/daphne /etc/nginx/sites-enabled/
 sudo certbot --nginx -d daphne.yourdomain.com
-sudo systemctl reload nginx
 ```
 
-## Backup
+## Proxmox LXC Notes
 
-### Neo4j Backup
-
-```bash
-# Stop Neo4j
-sudo systemctl stop neo4j
-
-# Backup data directory
-sudo tar -czf neo4j-backup-$(date +%Y%m%d).tar.gz /var/lib/neo4j/data
-
-# Restart
-sudo systemctl start neo4j
-```
-
-For online backups, use `neo4j-admin backup` (Enterprise) or neo4j-dump (Community).
-
-## Troubleshooting
-
-### Service Won't Start
-
-```bash
-# Check logs
-sudo journalctl -u daphne -n 50 --no-pager
-
-# Test manually
-cd /opt/daphne
-sudo -u daphne .venv/bin/daphne
-```
-
-### Connection to Neo4j Failed
-
-```bash
-# Check Neo4j is running
-sudo systemctl status neo4j
-
-# Test connection
-cypher-shell -u neo4j -p your_password
-
-# Check .env credentials
-cat /opt/daphne/.env | grep NEO4J
-```
-
-### Permission Issues
-
-```bash
-# Reset ownership
-sudo chown -R daphne:daphne /opt/daphne
-
-# Check service is running as correct user
-ps aux | grep daphne
-```
-
-### Port Already in Use
-
-```bash
-# Find what's using the port
-sudo ss -tulpn | grep 8000
-sudo ss -tulpn | grep 8001
-
-# Kill the process if needed
-sudo kill <PID>
-```
+1. Use Ubuntu 22.04+ or Debian 12 template
+2. 1GB RAM is sufficient (no Neo4j — Graphiti runs separately)
+3. If Graphiti MCP runs on the same Proxmox host, use the host IP in `GRAPHITI_MCP_URL`
+4. For ngrok/Cloudflare Tunnel access during dev:
+   ```bash
+   # From your dev machine
+   ngrok http --url=your-subdomain.ngrok-free.dev 8080
+   ```
 
 ## Uninstalling
 
@@ -347,26 +213,5 @@ sudo kill <PID>
 sudo ./scripts/uninstall-service.sh
 ```
 
-This will:
-1. Stop and disable services
-2. Remove systemd service files
-3. Optionally remove `/opt/daphne` and the service user
-
-Neo4j and its data are not touched.
-
-## Proxmox LXC Notes
-
-If deploying to a Proxmox LXC container:
-
-1. Use Ubuntu 22.04 or Debian 12 template
-2. Allocate at least 2GB RAM (Neo4j is memory-hungry)
-3. Neo4j may need nesting enabled for some operations:
-   ```bash
-   # On Proxmox host
-   pct set <vmid> -features nesting=1
-   ```
-4. Consider running Neo4j on a separate LXC or on the Proxmox host
-
-## Docker Alternative
-
-See `scripts/docker-compose.yml` for a containerized deployment option (includes Neo4j).
+Stops the service, removes the systemd unit. Optionally removes `/opt/daphne`.
+Graphiti MCP and its data are not touched.

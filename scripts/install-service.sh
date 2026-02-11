@@ -1,8 +1,17 @@
 #!/bin/bash
 set -e
 
-# Daphne Service Installer
-# Run as root: sudo ./install-service.sh
+# Daphne Service Installer (Marvin + Graphiti branch)
+# Run as root: sudo ./scripts/install-service.sh
+#
+# This installs a single service (daphne-sms) that handles:
+# - Twilio SMS webhooks
+# - Web chat frontend
+# - Reminder scheduler
+#
+# Prerequisites:
+# - Graphiti MCP server running (see docker/ folder)
+# - uv (installed automatically if missing)
 
 INSTALL_DIR="/opt/daphne"
 
@@ -26,7 +35,7 @@ fi
 echo "Setting up $INSTALL_DIR..."
 mkdir -p "$INSTALL_DIR"
 
-# Copy project files (assumes we're running from project root)
+# Locate project files
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
 
@@ -37,7 +46,7 @@ if [[ -f "$INSTALL_DIR/.env" ]]; then
 fi
 
 echo "Copying project files from $PROJECT_DIR..."
-cp -r "$PROJECT_DIR/src" "$INSTALL_DIR/"
+cp -r "$PROJECT_DIR/daphne" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/pyproject.toml" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/README.md" "$INSTALL_DIR/"
 cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
@@ -55,44 +64,46 @@ if [[ ! -f "$INSTALL_DIR/.env" ]]; then
 # Daphne Configuration
 # Edit these values before starting the service
 
-# ElevenLabs (required)
-ELEVENLABS_API_KEY=your_api_key_here
-ELEVENLABS_AGENT_ID=your_agent_id_here
+# Google AI (required - for Marvin/Gemini)
+GOOGLE_API_KEY=your_google_api_key_here
 
-# Neo4j (adjust as needed)
-NEO4J_URI=bolt://localhost:7687
-NEO4J_USERNAME=neo4j
-NEO4J_PASSWORD=your_password_here
-NEO4J_DATABASE=neo4j
+# Graphiti MCP Server (required)
+GRAPHITI_MCP_URL=http://localhost:8082/mcp
 
-# MCP Server
-MCP_SERVER_HOST=0.0.0.0
-MCP_SERVER_PORT=8000
-MCP_AUTH_TOKEN=your_secret_token_here
-
-# Webhook Server
-WEBHOOK_HOST=0.0.0.0
-WEBHOOK_PORT=8001
-
-# Twilio (optional, for SMS)
-# TWILIO_ACCOUNT_SID=your_sid
-# TWILIO_AUTH_TOKEN=your_token
+# Twilio SMS (optional - for SMS interface)
+# TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxx
+# TWILIO_AUTH_TOKEN=your_auth_token
 # TWILIO_PHONE_NUMBER=+1234567890
+
+# Server
+SMS_WEBHOOK_HOST=0.0.0.0
+SMS_WEBHOOK_PORT=8080
+
+# Chat frontend auth
+# CHAT_AUTH_SECRET=your-secret-for-signing-tokens
+# CHAT_ALLOWED_PHONES=+61412345678
 EOF
     echo ""
     echo "⚠️  IMPORTANT: Edit $INSTALL_DIR/.env with your credentials!"
     echo ""
 fi
 
-# Sync dependencies with uv (creates .venv automatically)
-echo "Syncing dependencies with uv..."
+# Sync dependencies with uv
+echo "Syncing dependencies..."
 cd "$INSTALL_DIR"
-uv sync
+uv sync --extra twilio
 
-# Install systemd services
-echo "Installing systemd services..."
+# Remove old services if they exist
+if [[ -f /etc/systemd/system/daphne-webhooks.service ]]; then
+    echo "Removing old daphne-webhooks service..."
+    systemctl stop daphne-webhooks 2>/dev/null || true
+    systemctl disable daphne-webhooks 2>/dev/null || true
+    rm -f /etc/systemd/system/daphne-webhooks.service
+fi
+
+# Install systemd service
+echo "Installing systemd service..."
 cp "$SCRIPT_DIR/daphne.service" /etc/systemd/system/
-cp "$SCRIPT_DIR/daphne-webhooks.service" /etc/systemd/system/
 
 # Reload systemd
 systemctl daemon-reload
@@ -105,22 +116,17 @@ echo ""
 echo "1. Edit configuration:"
 echo "   sudo nano $INSTALL_DIR/.env"
 echo ""
-echo "2. Ensure Neo4j is running:"
-echo "   sudo systemctl status neo4j"
+echo "2. Ensure Graphiti MCP is running"
 echo ""
-echo "3. Start services:"
+echo "3. Start service:"
 echo "   sudo systemctl start daphne"
-echo "   sudo systemctl start daphne-webhooks"
 echo ""
 echo "4. Enable on boot:"
 echo "   sudo systemctl enable daphne"
-echo "   sudo systemctl enable daphne-webhooks"
 echo ""
 echo "5. Check status:"
 echo "   sudo systemctl status daphne"
-echo "   sudo systemctl status daphne-webhooks"
 echo ""
 echo "6. View logs:"
 echo "   sudo journalctl -u daphne -f"
-echo "   sudo journalctl -u daphne-webhooks -f"
 echo ""
