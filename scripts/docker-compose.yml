@@ -1,78 +1,69 @@
-# Docker Compose deployment for Daphne
-# 
-# Usage:
-#   1. Copy .env.example to .env and configure
-#   2. docker compose up -d
+# Daphne Full Stack - FalkorDB + Graphiti MCP + Daphne SMS
 #
-# This runs:
-#   - Neo4j database
-#   - Daphne MCP server
-#   - Daphne Webhook server
+# Preferred: Run from project root:
+#   docker compose -f docker/docker-compose.yml up -d
+#
+# Or from project root with this file:
+#   docker compose -f scripts/docker-compose.yml up -d
 
 services:
-  neo4j:
-    image: neo4j:5-community
-    container_name: daphne-neo4j
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: daphne-falkordb
     ports:
-      - "7474:7474"  # HTTP (browser UI)
-      - "7687:7687"  # Bolt protocol
+      - "6379:6379"
+      - "3000:3000"
     environment:
-      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:-password}
-      - NEO4J_PLUGINS=["apoc"]
+      - BROWSER=1
     volumes:
-      - neo4j_data:/data
-      - neo4j_logs:/logs
+      - falkordb_data:/data
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:7474"]
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
+      start_period: 10s
 
-  daphne:
-    build: ..
-    container_name: daphne-mcp
-    command: daphne
+  graphiti-mcp:
+    image: zepai/knowledge-graph-mcp:standalone
+    container_name: daphne-graphiti-mcp
     ports:
       - "8000:8000"
     environment:
-      - DAPHNE_NO_RELOAD=1
-      - NEO4J_URI=bolt://neo4j:7687
-      - NEO4J_USERNAME=neo4j
-      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password}
-      - NEO4J_DATABASE=neo4j
-      - MCP_SERVER_HOST=0.0.0.0
-      - MCP_SERVER_PORT=8000
-      - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY}
-      - ELEVENLABS_AGENT_ID=${ELEVENLABS_AGENT_ID}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - FALKORDB_URI=redis://falkordb:6379
+      - FALKORDB_DATABASE=daphne
+      - GRAPHITI_GROUP_ID=daphne
+      - SEMAPHORE_LIMIT=10
+      - CONFIG_PATH=/app/mcp/config/config.yaml
     depends_on:
-      neo4j:
+      falkordb:
         condition: service_healthy
     restart: unless-stopped
 
-  webhooks:
-    build: ..
-    container_name: daphne-webhooks
-    command: daphne-webhooks
+  daphne-sms:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: daphne-sms
+    command: daphne-sms
     ports:
-      - "8001:8001"
+      - "8080:8080"
     environment:
-      - NEO4J_URI=bolt://neo4j:7687
-      - NEO4J_USERNAME=neo4j
-      - NEO4J_PASSWORD=${NEO4J_PASSWORD:-password}
-      - NEO4J_DATABASE=neo4j
-      - WEBHOOK_HOST=0.0.0.0
-      - WEBHOOK_PORT=8001
-      - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY}
-      - ELEVENLABS_AGENT_ID=${ELEVENLABS_AGENT_ID}
-      - TWILIO_ACCOUNT_SID=${TWILIO_ACCOUNT_SID:-}
-      - TWILIO_AUTH_TOKEN=${TWILIO_AUTH_TOKEN:-}
-      - TWILIO_PHONE_NUMBER=${TWILIO_PHONE_NUMBER:-}
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - GRAPHITI_MCP_URL=http://graphiti-mcp:8000/mcp
+      - TELNYX_API_KEY=${TELNYX_API_KEY:-}
+      - TELNYX_PHONE_NUMBER=${TELNYX_PHONE_NUMBER:-}
+      - SMS_WEBHOOK_HOST=0.0.0.0
+      - SMS_WEBHOOK_PORT=8080
+      - CHAT_AUTH_SECRET=${CHAT_AUTH_SECRET:-dev-secret-change-in-production}
+      - CHAT_ALLOWED_PHONES=${CHAT_ALLOWED_PHONES:-}
     depends_on:
-      neo4j:
-        condition: service_healthy
+      graphiti-mcp:
+        condition: service_started
     restart: unless-stopped
 
 volumes:
-  neo4j_data:
-  neo4j_logs:
+  falkordb_data:
+    driver: local

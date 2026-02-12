@@ -2,7 +2,7 @@
 
 ## Environment Variables
 
-### For Graphiti MCP Server (Docker Container)
+### Graphiti MCP (Docker)
 
 **Required:**
 - `OPENAI_API_KEY` - Your OpenAI API key
@@ -13,14 +13,15 @@
 - `GRAPHITI_GROUP_ID` - Default: `daphne`
 - `SEMAPHORE_LIMIT` - Default: `10`
 
-### For ADK Agent (Your Machine)
+### Daphne SMS (Docker)
 
 **Required:**
-- `GOOGLE_API_KEY` - Your Google API key for Gemini (agent LLM)
+- `GOOGLE_API_KEY` - Google API key for Marvin/Gemini
 
 **Optional:**
-- `GRAPHITI_MCP_URL` - Default: `http://localhost:8000/mcp/`
-- `GRAPHITI_GROUP_ID` - Override group ID (default: `daphne`)
+- `GRAPHITI_MCP_URL` - In Docker: `http://graphiti-mcp:8000/mcp`
+- `TELNYX_API_KEY`, `TELNYX_PHONE_NUMBER` - For SMS
+- `CHAT_AUTH_SECRET`, `CHAT_ALLOWED_PHONES` - For chat auth
 
 ## Fixing the OpenAI API Key Issue
 
@@ -100,23 +101,14 @@ curl http://localhost:8000/health
 # Should return: {"status": "ok"}
 ```
 
-### 2. Check ADK Agent Connection
+### 2. Check Daphne SMS
 
-The agent will automatically connect when you run:
 ```bash
-uv run adk web --port 8080
+curl http://localhost:8080/health
+# → {"status": "healthy", "service": "daphne-sms"}
 ```
 
-It uses `MCPToolset` which connects to `GRAPHITI_MCP_URL` (default: `http://localhost:8000/mcp/`).
-
-### 3. Test Tools
-
-Once the agent is running, you should see Graphiti's tools available:
-- `add_episode`
-- `search_facts`
-- `search_nodes`
-- `get_episodes`
-- etc.
+Open http://localhost:8080 for the web chat.
 
 ## Troubleshooting
 

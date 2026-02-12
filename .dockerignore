@@ -1,0 +1,30 @@
+# Virtual env and caches
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+
+# Git and IDE
+.git
+.gitignore
+.cursor
+
+# Legacy / unused
+src/
+
+# Docker
+Dockerfile
+.dockerignore
+docker/
+
+# Docs and dev
+docs/
+*.md
+!README.md
+tests/
+scripts/
+.env
+.env.*
+!.env.example
+!docker/env.example
