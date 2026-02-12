@@ -5,7 +5,7 @@ set -e
 # Run as root: sudo ./scripts/install-service.sh
 #
 # This installs a single service (daphne-sms) that handles:
-# - Twilio SMS webhooks
+# - Telnyx SMS webhooks
 # - Web chat frontend
 # - Reminder scheduler
 #
@@ -70,10 +70,9 @@ GOOGLE_API_KEY=your_google_api_key_here
 # Graphiti MCP Server (required)
 GRAPHITI_MCP_URL=http://localhost:8082/mcp
 
-# Twilio SMS (optional - for SMS interface)
-# TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxx
-# TWILIO_AUTH_TOKEN=your_auth_token
-# TWILIO_PHONE_NUMBER=+1234567890
+# Telnyx SMS (optional - for SMS interface)
+# TELNYX_API_KEY=KEYxxxxxxxxxxxxxx
+# TELNYX_PHONE_NUMBER=+1234567890
 
 # Server
 SMS_WEBHOOK_HOST=0.0.0.0
@@ -91,7 +90,7 @@ fi
 # Sync dependencies with uv
 echo "Syncing dependencies..."
 cd "$INSTALL_DIR"
-uv sync --extra twilio
+uv sync --extra sms
 
 # Remove old services if they exist
 if [[ -f /etc/systemd/system/daphne-webhooks.service ]]; then

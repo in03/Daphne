@@ -12,7 +12,7 @@ case "${1:-restart}" in
         echo "Restarting Daphne..."
         cd "$APP_DIR"
         git pull 2>/dev/null || true
-        uv sync --extra twilio
+        uv sync --extra sms
         systemctl restart "$SERVICE"
         echo "Service restarted"
         ;;

@@ -11,6 +11,8 @@ keywords = ["pkms", "knowledge-management", "marvin", "gemini", "ai", "graphiti"
 dependencies = [
     # Marvin AI framework (simple, Pythonic agents)
     "marvin>=3.0.0",
+    # E.164 phone normalization
+    "phonenumbers>=8.13.0",
     # Pydantic AI Google support (for Gemini)
     "pydantic-ai-slim[google]>=0.2.0",
     # MCP client (for calling Graphiti MCP server)
@@ -28,9 +30,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Twilio SMS support
-twilio = [
-    "twilio>=9.0.0",
+# Telnyx SMS support
+sms = [
+    "telnyx>=2.0.0",
     "fastapi>=0.109.0",
     "uvicorn>=0.27.0",
 ]

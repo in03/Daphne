@@ -140,18 +140,6 @@ wheels = [
 ]
 
 [[package]]
-name = "aiohttp-retry"
-version = "2.9.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "aiohttp" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/9d/61/ebda4d8e3d8cfa1fd3db0fb428db2dd7461d5742cea35178277ad180b033/aiohttp_retry-2.9.1.tar.gz", hash = "sha256:8eb75e904ed4ee5c2ec242fefe85bf04240f685391c4879d8f541d6028ff01f1", size = 13608 }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/1a/99/84ba7273339d0f3dfa57901b846489d2e5c2cd731470167757f1935fffbd/aiohttp_retry-2.9.1-py3-none-any.whl", hash = "sha256:66d2759d1921838256a05a3f80ad7e724936f083e35be5abb5e16eed6be6dc54", size = 9981 },
-]
-
-[[package]]
 name = "aiosignal"
 version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -617,6 +605,7 @@ dependencies = [
     { name = "aiosqlite" },
     { name = "marvin" },
     { name = "mcp" },
+    { name = "phonenumbers" },
     { name = "pydantic" },
     { name = "pydantic-ai-slim", extra = ["google"] },
     { name = "pydantic-settings" },
@@ -636,21 +625,22 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "ruff" },
 ]
-twilio = [
+sms = [
     { name = "fastapi" },
-    { name = "twilio" },
+    { name = "telnyx" },
     { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
-    { name = "fastapi", marker = "extra == 'twilio'", specifier = ">=0.109.0" },
+    { name = "fastapi", marker = "extra == 'sms'", specifier = ">=0.109.0" },
     { name = "google-adk", marker = "extra == 'adk'", specifier = ">=1.0.0" },
     { name = "httpx", marker = "extra == 'adk'", specifier = ">=0.27.0" },
     { name = "marvin", specifier = ">=3.0.0" },
     { name = "mcp", specifier = ">=1.0.0" },
     { name = "nest-asyncio", marker = "extra == 'adk'", specifier = ">=1.6.0" },
+    { name = "phonenumbers", specifier = ">=8.13.0" },
     { name = "pydantic", specifier = ">=2.0.0" },
     { name = "pydantic-ai-slim", extras = ["google"], specifier = ">=0.2.0" },
     { name = "pydantic-settings", specifier = ">=2.0.0" },
@@ -659,11 +649,11 @@ requires-dist = [
     { name = "python-dotenv", specifier = ">=1.0.0" },
     { name = "rich", specifier = ">=13.0.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.2.0" },
-    { name = "twilio", marker = "extra == 'twilio'", specifier = ">=9.0.0" },
+    { name = "telnyx", marker = "extra == 'sms'", specifier = ">=2.0.0" },
     { name = "tzdata", specifier = ">=2024.1" },
-    { name = "uvicorn", marker = "extra == 'twilio'", specifier = ">=0.27.0" },
+    { name = "uvicorn", marker = "extra == 'sms'", specifier = ">=0.27.0" },
 ]
-provides-extras = ["twilio", "adk", "dev"]
+provides-extras = ["sms", "adk", "dev"]
 
 [[package]]
 name = "diskcache"
@@ -2646,6 +2636,15 @@ wheels = [
 ]
 
 [[package]]
+name = "phonenumbers"
+version = "9.0.23"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/e5/1a/d1a90630b5f5e6ff3918f1ab6958430c051c3f311610780bcd9bc7200a5d/phonenumbers-9.0.23.tar.gz", hash = "sha256:e5aa44844684ffb4928f25a7b8c31dbf6e3763138cb13edd2ab03bf6d4803d98", size = 2298342 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/06/91/17099726260627a23109abf9590b02f08ff3798e3722d760a1f142d9932d/phonenumbers-9.0.23-py2.py3-none-any.whl", hash = "sha256:f29651fb72ba4d22d2691bb0b432f1d2c93fd49cc7b89aa6c11bd6b0e4167412", size = 2584396 },
+]
+
+[[package]]
 name = "platformdirs"
 version = "4.5.1"
 source = { registry = "https://pypi.org/simple" }
@@ -3864,6 +3863,23 @@ wheels = [
 ]
 
 [[package]]
+name = "telnyx"
+version = "4.27.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "distro" },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "sniffio" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c9/34/ca9a10b21486e703a281a9bfba3d32c53a997876eb170f3d20d2c8c68db9/telnyx-4.27.0.tar.gz", hash = "sha256:d10d57f64ebbfa55e6dc6466fcc880a724c7afabac55c171c431e0ca471fca93", size = 1040473 }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/75/3a/40d282e29f6363cd32ea452cb2f32abc9a5f362ba1cbeef4292aae23e4e6/telnyx-4.27.0-py3-none-any.whl", hash = "sha256:5de5fbe26290c32ff25d39ac9d7e3830fe855f3d943f82866cf03bb77e40390d", size = 2057421 },
+]
+
+[[package]]
 name = "temporalio"
 version = "1.20.0"
 source = { registry = "https://pypi.org/simple" }
@@ -3981,21 +3997,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a8/4b/29b4ef32e036bb34e4ab51796dd745cdba7ed47ad142a9f4a1eb8e0c744d/tqdm-4.67.1.tar.gz", hash = "sha256:f8aef9c52c08c13a65f30ea34f4e5aac3fd1a34959879d7e59e63027286627f2", size = 169737 }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d0/30/dc54f88dd4a2b5dc8a0279bdd7270e735851848b762aeb1c1184ed1f6b14/tqdm-4.67.1-py3-none-any.whl", hash = "sha256:26445eca388f82e72884e0d580d5464cd801a3ea01e63e5601bdff9ba6a48de2", size = 78540 },
-]
-
-[[package]]
-name = "twilio"
-version = "9.9.1"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "aiohttp" },
-    { name = "aiohttp-retry" },
-    { name = "pyjwt" },
-    { name = "requests" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f6/ca/ea2f9a210c589a337abee60a1b5e7ab091d453bc18a7e0225a1a55c6c187/twilio-9.9.1.tar.gz", hash = "sha256:0ddf56092d2f613a3da56355eb4a0b39fc7c8ef10f1e073f558fab3e4b6c957b", size = 947827 }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/3b/b6/57428b1c26852aeb5802f76787dc45839457984b1026eeab186472783c66/twilio-9.9.1-py2.py3-none-any.whl", hash = "sha256:b4a8b0ef241d7f87f5ea0915b76e50bf2d2ff73a3c67604664bfac09cb1047a7", size = 1846062 },
 ]
 
 [[package]]

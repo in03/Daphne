@@ -27,7 +27,7 @@ cp "$PROJECT_DIR/uv.lock" "$INSTALL_DIR/" 2>/dev/null || true
 # Sync dependencies
 echo "Syncing dependencies..."
 cd "$INSTALL_DIR"
-uv sync --extra twilio
+uv sync --extra sms
 
 # Update service file
 cp "$SCRIPT_DIR/daphne.service" /etc/systemd/system/

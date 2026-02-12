@@ -6,8 +6,8 @@ Deploy Daphne to a Linux server (or Proxmox LXC) with a single systemd service.
 
 One service (`daphne-sms`) runs everything:
 - **Web chat** frontend (brutalist, mobile PWA)
-- **Twilio SMS** webhooks
-- **Reminder scheduler** (SQLite-backed, dispatches via Marvin + Twilio)
+- **Telnyx SMS** webhooks
+- **Reminder scheduler** (SQLite-backed, dispatches via Marvin + Telnyx)
 
 External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on same host).
 
@@ -18,7 +18,7 @@ External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on sa
 │  ├── GET /          → chat frontend      │
 │  ├── POST /auth     → phone auth         │
 │  ├── POST /chat     → agent conversation │
-│  ├── POST /webhooks/twilio/sms           │
+│  ├── POST /webhooks/telnyx               │
 │  └── reminder scheduler (background)     │
 │                                          │
 │  SQLite: reminders.db                    │
@@ -69,11 +69,12 @@ Required for Marvin/Gemini:
 GOOGLE_API_KEY=your_key_here
 ```
 
-### Twilio (optional, for SMS)
+### Telnyx (optional, for SMS)
 
-1. Create account at https://www.twilio.com
-2. Get a phone number
-3. Configure webhook URL: `https://your-domain.com/webhooks/twilio/sms`
+1. Create account at https://telnyx.com
+2. Buy a messaging-enabled phone number
+3. Create a messaging profile, set webhook URL: `https://your-domain.com/webhooks/telnyx`
+4. Create an API key
 
 ## Manual Installation
 
@@ -92,8 +93,8 @@ cd /opt/daphne
 # Install uv if needed
 curl -LsSf https://astral.sh/uv/install.sh | sh
 
-# Sync (includes Twilio/FastAPI extras)
-uv sync --extra twilio
+# Sync (includes Telnyx/FastAPI extras)
+uv sync --extra sms
 ```
 
 ### 3. Configure
@@ -114,10 +115,9 @@ SMS_WEBHOOK_PORT=8080
 
 Optional:
 ```bash
-# Twilio SMS
-TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxx
-TWILIO_AUTH_TOKEN=your_auth_token
-TWILIO_PHONE_NUMBER=+1234567890
+# Telnyx SMS
+TELNYX_API_KEY=KEYxxxxxxxxxxxxxx
+TELNYX_PHONE_NUMBER=+1234567890
 
 # Chat frontend auth
 CHAT_AUTH_SECRET=a-long-random-string
@@ -171,7 +171,7 @@ This pulls latest code, copies files (preserving `.env`), syncs deps, and restar
 
 | Service | Default Port | Purpose |
 |---------|-------------|---------|
-| daphne  | 8080        | Chat frontend + Twilio webhooks + API |
+| daphne  | 8080        | Chat frontend + Telnyx webhooks + API |
 
 ### Reverse Proxy (Nginx)
 

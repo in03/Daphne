@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from .phone import normalize_phone
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -44,10 +46,9 @@ class Settings(BaseSettings):
     # Default group ID for single-user mode
     default_group_id: str = Field(default="daphne", description="Default group ID for memories")
 
-    # Twilio (optional - for SMS support)
-    twilio_account_sid: str = Field(default="", description="Twilio Account SID")
-    twilio_auth_token: str = Field(default="", description="Twilio Auth Token")
-    twilio_phone_number: str = Field(default="", description="Twilio phone number")
+    # Telnyx (optional - for SMS support)
+    telnyx_api_key: str = Field(default="", description="Telnyx API key")
+    telnyx_phone_number: str = Field(default="", description="Telnyx phone number (E.164)")
 
     # SMS Webhook Server
     sms_webhook_host: str = Field(default="0.0.0.0", description="SMS webhook server host")
@@ -67,19 +68,25 @@ class Settings(BaseSettings):
     )
 
     def is_phone_allowed(self, phone: str) -> bool:
-        """Check if a phone number is on the whitelist. Empty whitelist = allow all."""
+        """Check if a phone number is on the whitelist. Empty whitelist = allow all.
+        Both the input and whitelist entries are normalized to E.164 for consistent matching.
+        """
         if not self.chat_allowed_phones.strip():
             return True
-        allowed = [p.strip() for p in self.chat_allowed_phones.split(",") if p.strip()]
-        return phone in allowed
+        normalized = normalize_phone(phone)
+        if not normalized:
+            return False
+        allowed_raw = [p.strip() for p in self.chat_allowed_phones.split(",") if p.strip()]
+        allowed_normalized = {normalize_phone(p) for p in allowed_raw if normalize_phone(p)}
+        return normalized in allowed_normalized
 
-    def get_twilio_client(self):
-        """Get a Twilio client if credentials are configured."""
-        if not self.twilio_account_sid or not self.twilio_auth_token:
+    def get_telnyx_client(self):
+        """Get a Telnyx client if configured. Returns None if not."""
+        if not self.telnyx_api_key:
             return None
         try:
-            from twilio.rest import Client
-            return Client(self.twilio_account_sid, self.twilio_auth_token)
+            from telnyx import Telnyx
+            return Telnyx(api_key=self.telnyx_api_key)
         except ImportError:
             return None
 

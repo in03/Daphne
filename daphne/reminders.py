@@ -2,7 +2,7 @@
 Reminder system with SQLite storage and async scheduler.
 
 Simple, persistent reminders that fire SMS at the requested time.
-No external dependencies beyond aiosqlite and Twilio.
+No external dependencies beyond aiosqlite and Telnyx.
 """
 
 import asyncio
@@ -16,6 +16,7 @@ from pathlib import Path
 import aiosqlite
 
 from .config import settings
+from .phone import normalize_phone
 
 logger = logging.getLogger(__name__)
 
@@ -48,7 +49,7 @@ async def _get_db() -> AsyncIterator[aiosqlite.Connection]:
 
 
 async def init_db():
-    """Create the reminders table if it doesn't exist."""
+    """Create the reminders and onboarding tables if they don't exist."""
     async with _get_db() as db:
         await db.execute("""
             CREATE TABLE IF NOT EXISTS reminders (
@@ -66,8 +67,41 @@ async def init_db():
             CREATE INDEX IF NOT EXISTS idx_reminders_due
             ON reminders (status, remind_at)
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS onboarding (
+                phone_number TEXT PRIMARY KEY,
+                completed_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )
+        """)
         await db.commit()
     logger.info(f"Reminders DB initialized at {DB_PATH}")
+
+
+async def is_onboarding_complete(phone_number: str) -> bool:
+    """Check if user has completed onboarding (sent their first message)."""
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
+    async with _get_db() as db:
+        cursor = await db.execute(
+            "SELECT 1 FROM onboarding WHERE phone_number = ?",
+            (phone_number,),
+        )
+        return (await cursor.fetchone()) is not None
+
+
+async def mark_onboarding_complete(phone_number: str) -> None:
+    """Mark onboarding as complete for this user."""
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
+    async with _get_db() as db:
+        await db.execute(
+            """
+            INSERT INTO onboarding (phone_number) VALUES (?)
+            ON CONFLICT(phone_number) DO NOTHING
+            """,
+            (phone_number,),
+        )
+        await db.commit()
 
 
 async def create_reminder(phone_number: str, content: str, remind_at: datetime) -> dict:
@@ -82,6 +116,8 @@ async def create_reminder(phone_number: str, content: str, remind_at: datetime) 
     Returns:
         Dict with the created reminder details
     """
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
     async with _get_db() as db:
         cursor = await db.execute(
             "INSERT INTO reminders (phone_number, content, remind_at) VALUES (?, ?, ?)",
@@ -102,6 +138,8 @@ async def create_reminder(phone_number: str, content: str, remind_at: datetime) 
 
 async def get_pending_reminders(phone_number: str | None = None) -> list[dict]:
     """Get pending reminders, optionally filtered by phone number."""
+    if phone_number and phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
     async with _get_db() as db:
         if phone_number:
             cursor = await db.execute(
@@ -155,6 +193,8 @@ async def cancel_reminder(reminder_id: int, phone_number: str) -> bool:
 
     Returns True if the reminder was found and cancelled.
     """
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
     async with _get_db() as db:
         cursor = await db.execute(
             "UPDATE reminders SET status = ? WHERE id = ? AND phone_number = ? AND status = ?",
@@ -180,8 +220,8 @@ class ReminderScheduler:
     Runs as an asyncio task - no APScheduler needed.
     """
 
-    def __init__(self, twilio_client=None, check_interval: int = 30):
-        self.twilio_client = twilio_client
+    def __init__(self, telnyx_client=None, check_interval: int = 30):
+        self.telnyx = telnyx_client
         self.check_interval = check_interval
         self._task: asyncio.Task | None = None
         self._running = False
@@ -250,9 +290,9 @@ class ReminderScheduler:
             await mark_sent(reminder_id)
             return
 
-        if not self.twilio_client:
-            logger.warning(f"No Twilio client - reminder #{reminder_id} cannot be sent")
-            await mark_failed(reminder_id, "No Twilio client configured")
+        if not self.telnyx:
+            logger.warning(f"No Telnyx client - reminder #{reminder_id} cannot be sent")
+            await mark_failed(reminder_id, "Telnyx not configured")
             return
 
         try:
@@ -270,10 +310,10 @@ class ReminderScheduler:
 
             # Send agent's response via SMS
             response = str(response) if response else f"⏰ Reminder: {content}"
-            self.twilio_client.messages.create(
+            self.telnyx.messages.send(
+                from_=settings.telnyx_phone_number,
                 to=phone,
-                from_=settings.twilio_phone_number,
-                body=response,
+                text=response,
             )
 
             await mark_sent(reminder_id)
@@ -283,10 +323,10 @@ class ReminderScheduler:
             logger.error(f"Failed to send reminder #{reminder_id}: {e}")
             # Fallback: try sending raw reminder without agent
             try:
-                self.twilio_client.messages.create(
+                self.telnyx.messages.send(
+                    from_=settings.telnyx_phone_number,
                     to=phone,
-                    from_=settings.twilio_phone_number,
-                    body=f"⏰ Reminder: {content}",
+                    text=f"⏰ Reminder: {content}",
                 )
                 await mark_sent(reminder_id)
                 logger.info(f"Reminder #{reminder_id} sent via fallback")

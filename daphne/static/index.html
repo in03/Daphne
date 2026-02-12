@@ -58,6 +58,8 @@
     #login button:hover { background: #222; }
     #login button:active { background: #333; }
     #login .error { color: #c44; margin-bottom: 1rem; font-size: 0.9rem; }
+    #login .dim { color: #666; font-size: 0.9rem; }
+    #login #change-number { display: block; margin-top: 0.75rem; }
 
     #chat { display: none; flex: 1; flex-direction: column; }
     #chat.visible { display: flex; }
@@ -84,6 +86,27 @@
       border: 1px solid #333;
     }
     .msg .meta { font-size: 0.75rem; color: #666; margin-bottom: 0.25rem; }
+    .tool-call {
+      font-size: 0.8rem;
+      color: #777;
+      padding: 0.15rem 0;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tool-call .tool-icon { display: inline-block; width: 1.5em; text-align: center; }
+    .tool-call .tool-name { color: #999; }
+    .tool-call .tool-args { color: #666; }
+    @keyframes spin {
+      0% { content: '⠋'; } 8% { content: '⠙'; } 16% { content: '⠹'; }
+      24% { content: '⠸'; } 32% { content: '⠼'; } 40% { content: '⠴'; }
+      48% { content: '⠦'; } 56% { content: '⠧'; } 64% { content: '⠇'; }
+      72% { content: '⠏'; } 80% { content: '⠋'; } 100% { content: '⠋'; }
+    }
+    .tool-call .spinner::after {
+      content: '⠋';
+      animation: spin 0.8s steps(10) infinite;
+    }
     #input-area {
       padding: 0.75rem 1rem;
       padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
@@ -124,8 +147,16 @@
     <div id="login">
       <h1>Daphne</h1>
       <p id="login-error" class="error" style="display:none"></p>
-      <input type="tel" id="phone" placeholder="+1234567890" autocomplete="tel" inputmode="tel">
-      <button type="button" id="login-btn">Enter</button>
+      <div id="login-step-phone">
+        <input type="tel" id="phone" placeholder="+1234567890" autocomplete="tel" inputmode="tel">
+        <button type="button" id="send-code-btn">Send code</button>
+      </div>
+      <div id="login-step-code" style="display:none">
+        <p id="code-prompt" class="dim">Enter the code sent to <span id="code-phone"></span></p>
+        <input type="text" id="code" placeholder="123456" autocomplete="one-time-code" inputmode="numeric" maxlength="6">
+        <button type="button" id="verify-btn">Verify</button>
+        <a href="#" id="change-number" class="dim">Change number</a>
+      </div>
     </div>
     <div id="chat">
       <div id="phone-display"></div>
@@ -156,54 +187,116 @@
     const loginEl = document.getElementById('login');
     const chatEl = document.getElementById('chat');
     const phoneEl = document.getElementById('phone');
-    const loginBtn = document.getElementById('login-btn');
+    const sendCodeBtn = document.getElementById('send-code-btn');
+    const stepPhone = document.getElementById('login-step-phone');
+    const stepCode = document.getElementById('login-step-code');
+    const codeEl = document.getElementById('code');
+    const codePhoneEl = document.getElementById('code-phone');
+    const verifyBtn = document.getElementById('verify-btn');
+    const changeNumberEl = document.getElementById('change-number');
     const loginError = document.getElementById('login-error');
     const messagesEl = document.getElementById('messages');
     const inputEl = document.getElementById('input');
     const sendBtn = document.getElementById('send');
     const phoneDisplay = document.getElementById('phone-display');
 
+    let _pendingPhone = '';
+
     function showLogin() {
       loginEl.style.display = 'flex';
       chatEl.classList.remove('visible');
+      stepPhone.style.display = 'block';
+      stepCode.style.display = 'none';
+      _pendingPhone = '';
     }
-    function showChat() {
+    async function showChat() {
       const auth = getAuth();
       if (!auth) return showLogin();
       loginEl.style.display = 'none';
       chatEl.classList.add('visible');
-      phoneDisplay.textContent = auth.phone + ' · ';
+      phoneDisplay.textContent = auth.phone + ' \u00b7 ';
       phoneDisplay.innerHTML += '<a href="#" id="logout">logout</a>';
       document.getElementById('logout').onclick = (e) => {
         e.preventDefault();
         clearAuth();
         showLogin();
       };
+      // Fetch onboarding status and show message if needed
+      try {
+        const r = await fetch('/onboarding-status', {
+          headers: { 'Authorization': 'Bearer ' + auth.token }
+        });
+        if (r.ok) {
+          const data = await r.json();
+          if (data.show_onboarding && data.message) {
+            addMsg(data.message, 'agent');
+          }
+        }
+      } catch {}
     }
 
-    loginBtn.onclick = async () => {
-      const phone = phoneEl.value.trim();
+    sendCodeBtn.onclick = async () => {
+      const phone = phoneEl.value.trim() ? (phoneEl.value.trim().startsWith('+') ? phoneEl.value.trim() : '+' + phoneEl.value.trim()) : '';
       if (!phone) return;
       loginError.style.display = 'none';
-      loginBtn.disabled = true;
+      sendCodeBtn.disabled = true;
       try {
-        const r = await fetch('/auth', {
+        const r = await fetch('/auth/request-code', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ phone: phone.startsWith('+') ? phone : '+' + phone })
+          body: JSON.stringify({ phone })
         });
         const data = await r.json();
-        if (!r.ok) throw new Error(data.detail || 'Auth failed');
-        setAuth({ token: data.token, phone: data.phone });
-        showChat();
+        if (!r.ok) throw new Error(data.detail || 'Failed to send code');
+        _pendingPhone = phone;
+        codePhoneEl.textContent = phone;
+        stepPhone.style.display = 'none';
+        stepCode.style.display = 'block';
+        codeEl.value = '';
+        codeEl.focus();
       } catch (e) {
         loginError.textContent = e.message || 'Failed';
         loginError.style.display = 'block';
       } finally {
-        loginBtn.disabled = false;
+        sendCodeBtn.disabled = false;
       }
     };
-    phoneEl.onkeydown = (e) => { if (e.key === 'Enter') loginBtn.click(); };
+    phoneEl.onkeydown = (e) => { if (e.key === 'Enter') sendCodeBtn.click(); };
+
+    verifyBtn.onclick = async () => {
+      if (!_pendingPhone) return;
+      const code = codeEl.value.trim();
+      if (!code) return;
+      loginError.style.display = 'none';
+      verifyBtn.disabled = true;
+      try {
+        const r = await fetch('/auth/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone: _pendingPhone, code })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.detail || 'Invalid code');
+        setAuth({ token: data.token, phone: data.phone });
+        showChat();
+      } catch (e) {
+        loginError.textContent = e.message || 'Invalid code';
+        loginError.style.display = 'block';
+      } finally {
+        verifyBtn.disabled = false;
+      }
+    };
+    codeEl.onkeydown = (e) => { if (e.key === 'Enter') verifyBtn.click(); };
+
+    changeNumberEl.onclick = (e) => {
+      e.preventDefault();
+      stepCode.style.display = 'none';
+      stepPhone.style.display = 'block';
+      _pendingPhone = '';
+      codeEl.value = '';
+    };
+
+    function scroll() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 
     function addMsg(text, role) {
       const div = document.createElement('div');
@@ -214,7 +307,41 @@
       div.appendChild(meta);
       div.appendChild(document.createTextNode(text));
       messagesEl.appendChild(div);
-      messagesEl.scrollTop = messagesEl.scrollHeight;
+      scroll();
+    }
+
+    function addToolCall(tool, args) {
+      const div = document.createElement('div');
+      div.className = 'tool-call';
+      div.dataset.tool = tool;
+      const argsStr = Object.keys(args).length
+        ? ': ' + JSON.stringify(args)
+        : '';
+      div.innerHTML =
+        '<span class="tool-icon"><span class="spinner"></span></span>' +
+        '<span class="tool-name">' + esc(tool) + '</span>' +
+        '<span class="tool-args">' + esc(argsStr) + '</span>';
+      messagesEl.appendChild(div);
+      scroll();
+      return div;
+    }
+
+    function markToolDone(tool) {
+      // Find the last spinning tool-call for this tool name
+      const els = messagesEl.querySelectorAll('.tool-call[data-tool="' + tool + '"]');
+      for (let i = els.length - 1; i >= 0; i--) {
+        const icon = els[i].querySelector('.tool-icon');
+        if (icon && icon.querySelector('.spinner')) {
+          icon.textContent = '\u2713';
+          return;
+        }
+      }
+    }
+
+    function esc(s) {
+      const d = document.createElement('div');
+      d.textContent = s;
+      return d.innerHTML;
     }
 
     sendBtn.onclick = async () => {
@@ -228,7 +355,7 @@
       sendBtn.disabled = true;
 
       try {
-        const r = await fetch('/chat', {
+        const r = await fetch('/chat/stream', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -236,9 +363,47 @@
           },
           body: JSON.stringify({ message: msg })
         });
-        const data = await r.json();
-        if (!r.ok) throw new Error(data.detail || 'Failed');
-        addMsg(data.response, 'agent');
+
+        if (!r.ok) {
+          let detail = 'Request failed';
+          try { detail = (await r.json()).detail || detail; } catch {}
+          throw new Error(detail);
+        }
+
+        const reader = r.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+
+          // Process complete lines
+          const lines = buf.split('\n');
+          buf = lines.pop(); // keep incomplete line in buffer
+          for (const line of lines) {
+            if (!line.trim()) continue;
+            try {
+              const ev = JSON.parse(line);
+              if (ev.type === 'tool_call') {
+                addToolCall(ev.tool, ev.args || {});
+              } else if (ev.type === 'tool_result') {
+                markToolDone(ev.tool);
+              } else if (ev.type === 'response') {
+                addMsg(ev.text, 'agent');
+              }
+            } catch {}
+          }
+        }
+
+        // Process any remaining buffer
+        if (buf.trim()) {
+          try {
+            const ev = JSON.parse(buf);
+            if (ev.type === 'response') addMsg(ev.text, 'agent');
+          } catch {}
+        }
       } catch (e) {
         addMsg('Error: ' + (e.message || 'Request failed'), 'agent');
       } finally {

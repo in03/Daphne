@@ -7,11 +7,20 @@ import marvin
 
 from .config import settings  # noqa: F401 - ensures config loads early
 from .graphiti_client import add_memory, search_memory
+from .phone import normalize_phone
 from .reminders import cancel_reminder as _cancel_reminder
 from .reminders import create_reminder, get_pending_reminders
 
 # Agent instructions
 AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, recall information, and set reminders.
+
+## Personality
+
+Friendly and conversational, but concise and to the point.
+- Use emojis to simplify attributes/properties
+- Use plain text formatting, not markdown.
+- Responses should not be longer than 150 characters when possible.
+- Condense, paraphrase and summarize notes to fit the 150 character limit unless requested verbatim.
 
 ## Your Capabilities
 
@@ -45,6 +54,35 @@ AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help
 - For temporal queries ("when did I note that?"), include dates
 - When setting reminders, confirm the time you understood and the content
 - All reminder times should be in AEST (+10:00). If the user doesn't specify a timezone, assume AEST.
+
+## Tool Usage
+
+- Call `recall` ONCE per topic. It searches both facts and entities. Do NOT call it again with a rephrased query — the results will be the same. Work with what you get.
+- If recall returns nothing, tell the user honestly. Do not retry.
+
+## Saving Memories
+
+- ALWAYS resolve relative dates/times to absolute dates before saving.
+  "yesterday" → "2026-02-11", "last Friday" → "2026-02-07", "two weeks ago" → "2026-01-28", etc.
+  Use the current time provided in your instructions to calculate this.
+- Store dates as ISO format (YYYY-MM-DD) or full ISO 8601 for datetimes.
+- The content passed to save_memory should contain resolved dates, never relative ones like "yesterday", "today", "last week", etc.
+
+Important: When handling memories, ignore details that are not relevant to the request.
+
+Bad Example:
+
+- User: What's on my watchlist
+- Agent: You have **Jurassic Park** (unwatched), **Shrek** (currently watching), and **The Lion King** (watched on 2025-01-01), also note that Chrissie likes the Lion King. I have some development notes related to watchlist handling formatting too.
+
+Good Example:
+
+- User: What's on my watchlist
+- Agent: - Jurassic Park ✨
+         - Shrek 👀
+         - Lion King ✅
+
+Consider similar formatting for any requested "lists".
 """
 
 
@@ -57,8 +95,13 @@ async def save_memory(content: str, summary: str) -> str:
     """
     Save information to Daphne's memory.
 
+    IMPORTANT: Resolve ALL relative dates/times to absolute dates before saving.
+    "yesterday" → "2026-02-11", "last week" → the actual date, etc.
+    Never store "yesterday", "today", "last Friday" — always store the real date.
+
     Args:
-        content: The full content to remember (include context, state, details)
+        content: The full content to remember (include context, state, details).
+                 All dates must be absolute (YYYY-MM-DD or ISO 8601).
         summary: A brief summary of what's being saved
 
     Returns:
@@ -74,6 +117,10 @@ async def save_memory(content: str, summary: str) -> str:
 async def recall(query: str) -> str:
     """
     Search Daphne's memory for relevant information.
+    Searches both facts/relationships AND entities/nodes.
+
+    IMPORTANT: Call this tool ONCE per topic. Do NOT retry with rephrased
+    queries — the results won't improve. Work with what you get.
 
     Args:
         query: What to search for (natural language)
@@ -81,12 +128,32 @@ async def recall(query: str) -> str:
     Returns:
         Relevant memories and facts, or indication if nothing found
     """
-    results = await search_memory(query=query, max_results=5)
+    from .graphiti_client import GraphitiClient
 
-    if not results:
+    client = GraphitiClient.get_instance()
+
+    # Search both facts and nodes in parallel for comprehensive results
+    import asyncio
+
+    facts_task = search_memory(query=query, max_results=10)
+    nodes_task = client.search_nodes(query=query, max_results=10)
+
+    facts, nodes_result = await asyncio.gather(facts_task, nodes_task, return_exceptions=True)
+
+    parts = []
+
+    if isinstance(facts, list) and facts:
+        parts.append(f"Facts: {json.dumps(facts, default=str)}")
+
+    if isinstance(nodes_result, dict):
+        nodes = nodes_result.get("nodes", nodes_result.get("results", []))
+        if nodes:
+            parts.append(f"Entities: {json.dumps(nodes, default=str)}")
+
+    if not parts:
         return "No memories found matching that query."
 
-    return f"Found memories: {json.dumps(results, default=str)}"
+    return "\n".join(parts)
 
 
 # ============================================================================
@@ -120,6 +187,9 @@ async def set_reminder(content: str, remind_at_iso: str, phone_number: str = "cl
     if remind_at <= datetime.now(UTC):
         return "That time is in the past. Please provide a future time."
 
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
+
     result = await create_reminder(
         phone_number=phone_number,
         content=content,
@@ -143,6 +213,8 @@ async def list_reminders(phone_number: str = "cli") -> str:
     Returns:
         Formatted list of pending reminders
     """
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
     reminders = await get_pending_reminders(phone_number)
 
     if not reminders:
@@ -166,6 +238,8 @@ async def cancel_a_reminder(reminder_id: int, phone_number: str = "cli") -> str:
     Returns:
         Confirmation or error message
     """
+    if phone_number != "cli":
+        phone_number = normalize_phone(phone_number) or phone_number
     success = await _cancel_reminder(reminder_id, phone_number)
 
     if success:

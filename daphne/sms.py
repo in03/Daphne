@@ -1,8 +1,8 @@
 """
-Twilio SMS Handler for Daphne (Marvin + Graphiti)
+Telnyx SMS Handler for Daphne (Marvin + Graphiti)
 
-Handles incoming SMS via Twilio webhook, processes through Marvin agent,
-and sends responses back via Twilio API.
+Handles incoming SMS via Telnyx webhook, processes through Marvin agent,
+and sends responses back via Telnyx API.
 
 Features:
 - Message queuing for async processing (immediate webhook acknowledgment)
@@ -16,7 +16,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import html
 import json
 import logging
 from datetime import UTC, datetime, timezone, timedelta
@@ -25,19 +24,39 @@ from time import time
 from typing import NamedTuple
 
 import marvin
-from fastapi import FastAPI, Form, HTTPException, Request, Response
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from marvin.engine.events import ToolCallEvent, ToolResultEvent
+from marvin.handlers.handlers import AsyncHandler
 from pydantic import BaseModel
 
 from .agent import get_agent
 from .config import settings
-from .reminders import ReminderScheduler
+from .phone import normalize_phone
+from .reminders import ReminderScheduler, is_onboarding_complete, mark_onboarding_complete
 
 logger = logging.getLogger(__name__)
 
 # Token validity: 30 days
 TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
+
+# Verification code expiry (5 min)
+CODE_EXPIRY_SECONDS = 300
+_pending_codes: dict[str, tuple[str, float]] = {}
+
+ONBOARDING_MESSAGE = """Nice to meet you! I'm Daphne. A PKM assistant you can text with quick thoughts, notes and reminders. You can tell me things like 'Add milk to my shopping list' and I'll create the list and track the items for you.
+
+Some examples:
+- "Add Speed to my watchlist. That's one to watch with Dave on movie night"
+
+- "Sammy panadol @ 7:15pm. Remind me when to redose."
+
+- "Add Milk, bread, eggs, to my  shopping list. Remove cheese."
+
+If you ask for reminders, I'll text you. You can text back to reschedule or follow up with notes or tasks. You can also text me directly at any time.
+
+Before we get started, how about you tell me a bit about yourself? This helps me ground my data."""
 
 
 def _make_token(phone: str) -> str:
@@ -74,6 +93,34 @@ def _verify_token(token: str) -> str | None:
         return None
 
 
+def _generate_code() -> str:
+    """Generate a 6-digit verification code."""
+    import random
+    return "".join(str(random.randint(0, 9)) for _ in range(6))
+
+
+def _store_code(phone: str, code: str) -> None:
+    """Store verification code with expiry."""
+    global _pending_codes
+    _pending_codes[phone] = (code, time() + CODE_EXPIRY_SECONDS)
+
+
+def _verify_code(phone: str, code: str) -> bool:
+    """Verify code and consume it. Returns True if valid."""
+    global _pending_codes
+    entry = _pending_codes.get(phone)
+    if not entry:
+        return False
+    stored_code, expires = entry
+    if time() > expires:
+        del _pending_codes[phone]
+        return False
+    if not hmac.compare_digest(stored_code, code):
+        return False
+    del _pending_codes[phone]
+    return True
+
+
 # ============================================================================
 # Message Queue
 # ============================================================================
@@ -84,8 +131,6 @@ class QueuedMessage(NamedTuple):
 
     phone_number: str
     message_text: str
-    twilio_from_number: str
-    message_sid: str | None
 
 
 class MessageQueue:
@@ -138,7 +183,6 @@ class MessageQueue:
                     await self._handler.process_message(
                         phone_number=message.phone_number,
                         message_text=message.message_text,
-                        twilio_from_number=message.twilio_from_number,
                     )
                 except Exception as e:
                     logger.error(f"Worker {worker_id} error: {e}", exc_info=True)
@@ -159,27 +203,26 @@ class MessageQueue:
 class SMSHandler:
     """Processes SMS messages through the Marvin agent with persistent threads."""
 
-    def __init__(self, twilio_client=None):
-        self.twilio_client = twilio_client
+    def __init__(self, telnyx_client=None):
+        self.telnyx = telnyx_client
 
     def get_thread(self, phone_number: str) -> marvin.Thread:
         """Get or create a persistent Marvin Thread for this phone number."""
         return marvin.Thread(id=f"sms-{phone_number}")
 
-    async def send_sms(self, to: str, body: str, from_number: str | None = None):
-        """Send an SMS via Twilio API."""
-        if self.twilio_client is None:
-            logger.warning(f"No Twilio client, would send to {to}: {body}")
+    async def send_sms(self, to: str, body: str):
+        """Send an SMS via Telnyx API."""
+        if not self.telnyx:
+            logger.warning(f"No Telnyx client, would send to {to}: {body}")
             return
 
         try:
-            from_num = from_number or settings.twilio_phone_number
-            message = self.twilio_client.messages.create(
+            msg = self.telnyx.messages.send(
+                from_=settings.telnyx_phone_number,
                 to=to,
-                from_=from_num,
-                body=body,
+                text=body,
             )
-            logger.info(f"Sent SMS to {to}: {body[:50]}... (sid: {message.sid})")
+            logger.info(f"Sent SMS to {to}: {body[:50]}...")
         except Exception as e:
             logger.error(f"Failed to send SMS to {to}: {e}")
 
@@ -230,7 +273,6 @@ class SMSHandler:
         self,
         phone_number: str,
         message_text: str,
-        twilio_from_number: str,
     ) -> None:
         """
         Process an incoming SMS through the Marvin agent.
@@ -240,12 +282,8 @@ class SMSHandler:
         """
         response = await self.get_response(phone_number, message_text)
 
-        # Send final response via Twilio
-        await self.send_sms(
-            to=phone_number,
-            body=response,
-            from_number=twilio_from_number,
-        )
+        # Send final response via Telnyx
+        await self.send_sms(to=phone_number, body=response)
 
         logger.info(f"[{phone_number}] Done. Response: {response[:80]}")
 
@@ -259,9 +297,9 @@ _handler: SMSHandler | None = None
 _scheduler: ReminderScheduler | None = None
 
 app = FastAPI(
-    title="Daphne SMS Webhook",
-    description="Twilio SMS webhook handler for Daphne",
-    version="0.4.0",
+    title="Daphne SMS",
+    description="Telnyx SMS webhook + web chat for Daphne",
+    version="0.5.0",
 )
 
 
@@ -270,20 +308,20 @@ async def startup_event():
     """Start message queue workers and reminder scheduler on app startup."""
     global _handler, _scheduler
 
-    twilio_client = settings.get_twilio_client()
+    telnyx_client = settings.get_telnyx_client()
 
-    if twilio_client:
-        logger.info("Twilio client initialized")
+    if telnyx_client:
+        logger.info("Telnyx client initialized")
     else:
-        logger.warning("Twilio credentials not configured - responses will be logged only")
+        logger.warning("Telnyx not configured - SMS will be logged only")
 
     # Start message queue
-    _handler = SMSHandler(twilio_client=twilio_client)
+    _handler = SMSHandler(telnyx_client=telnyx_client)
     _message_queue.set_handler(_handler)
     await _message_queue.start()
 
     # Start reminder scheduler
-    _scheduler = ReminderScheduler(twilio_client=twilio_client)
+    _scheduler = ReminderScheduler(telnyx_client=telnyx_client)
     await _scheduler.start()
 
     logger.info("Daphne SMS webhook ready")
@@ -297,13 +335,6 @@ async def shutdown_event():
     logger.info("Daphne SMS webhook shutdown")
 
 
-def format_twiml(message: str) -> Response:
-    """Format a TwiML response."""
-    safe = html.escape(message)
-    twiml = f'<?xml version="1.0" encoding="UTF-8"?>\n<Response>\n    <Message>{safe}</Message>\n</Response>'
-    return Response(content=twiml, media_type="application/xml")
-
-
 # ============================================================================
 # Chat frontend API
 # ============================================================================
@@ -313,26 +344,84 @@ class AuthRequest(BaseModel):
     phone: str
 
 
+class VerifyRequest(BaseModel):
+    phone: str
+    code: str
+
+
 class ChatRequest(BaseModel):
     message: str
 
 
-@app.post("/auth")
-async def chat_auth(req: AuthRequest) -> dict:
+@app.post("/auth/request-code")
+async def auth_request_code(req: AuthRequest) -> dict:
     """
-    Exchange phone number for an auth token.
-    Phone must be on the CHAT_ALLOWED_PHONES whitelist.
+    Send a verification code to the phone.
+    Phone must be on CHAT_ALLOWED_PHONES. SMS via Telnyx.
+    Phone is normalized to E.164.
     """
-    phone = req.phone.strip()
+    phone = normalize_phone(req.phone.strip())
     if not phone:
-        raise HTTPException(400, "Phone number required")
-    # Normalize: accept with or without +
-    if not phone.startswith("+"):
-        phone = "+" + phone
+        raise HTTPException(400, "Invalid phone number")
     if not settings.is_phone_allowed(phone):
         raise HTTPException(403, "Phone number not authorized")
+
+    code = _generate_code()
+    _store_code(phone, code)
+
+    telnyx_client = settings.get_telnyx_client()
+    if not telnyx_client:
+        raise HTTPException(503, "SMS not configured - cannot send verification code")
+
+    try:
+        telnyx_client.messages.send(
+            from_=settings.telnyx_phone_number,
+            to=phone,
+            text=f"Your Daphne verification code is {code}. It expires in 5 minutes.",
+        )
+    except Exception as e:
+        logger.error(f"Failed to send verification code to {phone}: {e}")
+        raise HTTPException(503, "Failed to send verification code")
+
+    return {"status": "sent"}
+
+
+@app.post("/auth/verify")
+async def auth_verify(req: VerifyRequest) -> dict:
+    """Verify the code and return a token. Also returns show_onboarding."""
+    phone = normalize_phone(req.phone.strip())
+    if not phone:
+        raise HTTPException(400, "Invalid phone number")
+    if not settings.is_phone_allowed(phone):
+        raise HTTPException(403, "Phone number not authorized")
+
+    if not _verify_code(phone, req.code.strip()):
+        raise HTTPException(401, "Invalid or expired code")
+
     token = _make_token(phone)
-    return {"token": token, "phone": phone}
+    show_onboarding = not await is_onboarding_complete(phone)
+    out = {"token": token, "phone": phone, "show_onboarding": show_onboarding}
+    if show_onboarding:
+        out["onboarding_message"] = ONBOARDING_MESSAGE
+    return out
+
+
+@app.get("/onboarding-status")
+async def onboarding_status(request: Request) -> dict:
+    """Return whether to show the onboarding message. Requires auth."""
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "Missing or invalid Authorization header")
+    token = auth[7:].strip()
+    phone = _verify_token(token)
+    if not phone:
+        raise HTTPException(401, "Invalid or expired token")
+
+    show_onboarding = not await is_onboarding_complete(phone)
+    out = {"show_onboarding": show_onboarding}
+    if show_onboarding:
+        out["message"] = ONBOARDING_MESSAGE
+    return out
 
 
 @app.post("/chat")
@@ -354,8 +443,121 @@ async def chat_message(req: ChatRequest, request: Request) -> dict:
     if _handler is None:
         raise HTTPException(503, "Service not ready")
 
+    await mark_onboarding_complete(phone)
     response = await _handler.get_response(phone, req.message.strip())
     return {"response": response}
+
+
+class _ToolEventHandler(AsyncHandler):
+    """Captures tool call events and pushes them to a queue for streaming."""
+
+    def __init__(self):
+        self.queue: asyncio.Queue[dict] = asyncio.Queue()
+
+    async def on_tool_call(self, event: ToolCallEvent):
+        try:
+            args = event.args_dict()
+        except Exception:
+            args = {}
+        await self.queue.put({
+            "type": "tool_call",
+            "tool": event.message.tool_name,
+            "args": args,
+        })
+
+    async def on_tool_result(self, event: ToolResultEvent):
+        await self.queue.put({
+            "type": "tool_result",
+            "tool": event.message.tool_name,
+        })
+
+
+@app.post("/chat/stream")
+async def chat_stream(req: ChatRequest, request: Request):
+    """
+    Streaming chat endpoint. Returns newline-delimited JSON:
+      {"type":"tool_call","tool":"recall","args":{...}}
+      {"type":"tool_result","tool":"recall"}
+      {"type":"response","text":"Here's what I found..."}
+    """
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "Missing or invalid Authorization header")
+    token = auth[7:].strip()
+    phone = _verify_token(token)
+    if not phone:
+        raise HTTPException(401, "Invalid or expired token")
+
+    if not req.message.strip():
+        raise HTTPException(400, "Message cannot be empty")
+
+    if _handler is None:
+        raise HTTPException(503, "Service not ready")
+
+    # Mark onboarding complete on first message
+    await mark_onboarding_complete(phone)
+
+    async def event_stream():
+        handler = _ToolEventHandler()
+        agent = get_agent()
+        thread = _handler.get_thread(phone)
+
+        now_utc = datetime.now(UTC)
+        now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
+        instructions = (
+            f"The user's phone number is {phone}. "
+            f"Use this as the phone_number parameter for reminders.\n"
+            f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
+            f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
+        )
+
+        # Run agent in background task so we can stream events as they arrive
+        response_text = ""
+        error_text = ""
+
+        async def run_agent():
+            nonlocal response_text, error_text
+            try:
+                result = await asyncio.wait_for(
+                    marvin.say_async(
+                        req.message.strip(),
+                        agent=agent,
+                        thread=thread,
+                        instructions=instructions,
+                        handlers=[handler],
+                    ),
+                    timeout=120,
+                )
+                response_text = str(result) if result else "Hmm, I'm not sure what to say."
+            except TimeoutError:
+                error_text = "Sorry, that took too long. Try again?"
+            except Exception as e:
+                err = str(e)
+                if "429" in err or "RESOURCE_EXHAUSTED" in err:
+                    error_text = "I'm a bit busy right now. Try again in a minute!"
+                else:
+                    logger.error(f"[{phone}] Stream error: {e}", exc_info=True)
+                    error_text = "Sorry, something went wrong. Try again?"
+            # Signal done
+            await handler.queue.put(None)
+
+        task = asyncio.create_task(run_agent())
+
+        try:
+            while True:
+                event = await handler.queue.get()
+                if event is None:
+                    break
+                yield json.dumps(event) + "\n"
+
+            # Final response
+            text = response_text or error_text
+            yield json.dumps({"type": "response", "text": text}) + "\n"
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(event_stream(), media_type="application/x-ndjson")
 
 
 # ============================================================================
@@ -398,52 +600,46 @@ async def service_worker():
 
 
 # ============================================================================
-# Twilio webhooks
+# Telnyx webhooks
 # ============================================================================
 
 
-@app.post("/webhooks/twilio/sms")
-async def handle_twilio_sms(
-    From: str = Form(...),
-    To: str = Form(...),
-    Body: str = Form(...),
-    MessageSid: str = Form(None),
-):
+@app.post("/webhooks/telnyx")
+async def handle_telnyx_webhook(request: Request):
     """
-    Handle incoming SMS from Twilio.
+    Handle inbound SMS from Telnyx.
 
-    Queues the message for async processing and returns immediately.
-    The actual response is sent via Twilio API after processing.
+    Telnyx sends JSON with event_type "message.received".
+    Queues the message for async processing and returns 200 immediately.
+    Response is sent back via Telnyx API.
     """
-    phone_number = From
-    message_text = Body.strip()
+    body = await request.json()
+    data = body.get("data", {})
+    event_type = data.get("event_type", "")
 
-    logger.info(f"SMS from {phone_number}: {message_text[:80]} (sid: {MessageSid})")
+    if event_type == "message.received":
+        payload = data.get("payload", {})
+        raw_phone = payload.get("from", {}).get("phone_number", "")
+        phone_number = normalize_phone(raw_phone) if raw_phone else ""
+        message_text = (payload.get("text") or "").strip()
 
-    if not message_text:
-        return format_twiml("I didn't catch that. What can I help with?")
+        logger.info(f"SMS from {phone_number or raw_phone}: {message_text[:80]}")
 
-    await _message_queue.enqueue(
-        QueuedMessage(
-            phone_number=phone_number,
-            message_text=message_text,
-            twilio_from_number=To,
-            message_sid=MessageSid,
-        )
-    )
+        if phone_number and message_text:
+            await _message_queue.enqueue(
+                QueuedMessage(
+                    phone_number=phone_number,
+                    message_text=message_text,
+                )
+            )
+    elif event_type == "message.finalized":
+        payload = data.get("payload", {})
+        to = payload.get("to", [{}])[0].get("phone_number", "?")
+        status = payload.get("to", [{}])[0].get("status", "?")
+        logger.info(f"SMS delivery: {to} -> {status}")
+    else:
+        logger.debug(f"Telnyx event: {event_type}")
 
-    # Return empty response - all responses sent via Twilio API
-    return Response(content="", media_type="application/xml")
-
-
-@app.post("/webhooks/twilio/status")
-async def handle_twilio_status(
-    MessageSid: str = Form(None),
-    MessageStatus: str = Form(None),
-    ErrorCode: str = Form(None),
-):
-    """Handle SMS delivery status callbacks."""
-    logger.info(f"SMS status: {MessageSid} -> {MessageStatus} (error: {ErrorCode})")
     return {"status": "ok"}
 
 
