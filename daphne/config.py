@@ -54,6 +54,9 @@ class Settings(BaseSettings):
     sms_webhook_host: str = Field(default="0.0.0.0", description="SMS webhook server host")
     sms_webhook_port: int = Field(default=8080, description="SMS webhook server port")
 
+    # Data directory for SQLite (reminders, onboarding). Default: project root.
+    data_dir: str | None = Field(default=None, description="Directory for reminders.db (env: DATA_DIR)")
+
     # Chat frontend auth (token signing secret - set for production)
     chat_auth_secret: str = Field(
         default="dev-secret-change-in-production",

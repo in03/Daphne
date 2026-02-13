@@ -20,8 +20,11 @@ from .phone import normalize_phone
 
 logger = logging.getLogger(__name__)
 
-# Database location - next to .env in project root
-DB_PATH = Path(__file__).parent.parent / "reminders.db"
+# Database location - configurable via DAPHNE_DATA_DIR
+if settings.data_dir:
+    DB_PATH = Path(settings.data_dir) / "reminders.db"
+else:
+    DB_PATH = Path(__file__).parent.parent / "reminders.db"
 
 
 class ReminderStatus(str, Enum):
