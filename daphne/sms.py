@@ -240,8 +240,8 @@ class SMSHandler:
         return (
             f"## Working Memory\n{memory_block}\n\n"
             f"The user's phone number is {phone_number}. "
-            f"Use this as the user_id parameter for update_context "
-            f"and the phone_number parameter for reminders.\n"
+            f"Use this as user_id for update_context, phone_number for reminders, "
+            f"and group_id for deep_recall and archive_memory.\n"
             f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
             f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
         )

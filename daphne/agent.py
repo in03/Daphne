@@ -89,6 +89,7 @@ You have four levels of memory, from cheapest to most expensive:
 - Order: check working memory and conversation first, then `local_recall` (1-3 queries if helpful), then `deep_recall` only if local_recall finds nothing.
 - Use `local_recall` before `deep_recall`. You may pass multiple queries in one call for different angles.
 - Call `deep_recall` ONCE per topic if needed. Do NOT call it again with a rephrased query — work with what you get.
+- For web/SMS users, always pass the user's phone number as the group_id parameter to deep_recall and archive_memory so you search/store their data. Use "cli" only for terminal.
 - If deep_recall returns nothing, tell the user honestly. Do not retry.
 - When the user tells you something new about themselves (name, preference, etc.), use `update_context` to save it to working memory immediately.
 
@@ -220,7 +221,7 @@ async def local_recall(queries: list[str], user_id: str = "cli") -> str:
 # ============================================================================
 
 
-async def archive_memory(content: str, summary: str) -> str:
+async def archive_memory(content: str, summary: str, group_id: str = "cli") -> str:
     """
     Save information to the deep archive (Graphiti knowledge graph).
 
@@ -240,30 +241,34 @@ async def archive_memory(content: str, summary: str) -> str:
         content: The full content to remember (include context, state, details).
                  All dates must be absolute (YYYY-MM-DD or ISO 8601).
         summary: A brief summary of what's being saved
+        group_id: The user's phone number (from your instructions) so memories are stored per user. Use "cli" for terminal.
 
     Returns:
         Confirmation message
     """
+    gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
     result = await add_memory(
         content=content,
         name=summary,
+        group_id=gid,
     )
     return f"Archived. Server response: {json.dumps(result, default=str)}"
 
 
-async def deep_recall(query: str) -> str:
+async def deep_recall(query: str, group_id: str = "cli") -> str:
     """
     Search the deep archive (Graphiti knowledge graph) for information.
     Searches both facts/relationships AND entities/nodes.
 
-    EXPENSIVE — only use when working memory + conversation history
-    can't answer the question. Check your working memory section first.
+    EXPENSIVE — only use when working memory + conversation + local_recall
+    can't answer the question.
 
     IMPORTANT: Call this tool ONCE per topic. Do NOT retry with rephrased
     queries — the results won't improve. Work with what you get.
 
     Args:
         query: What to search for (natural language)
+        group_id: The user's phone number (from your instructions) so you search their memories. Use "cli" for terminal.
 
     Returns:
         Relevant memories and facts, or indication if nothing found
@@ -271,12 +276,13 @@ async def deep_recall(query: str) -> str:
     from .graphiti_client import GraphitiClient
 
     client = GraphitiClient.get_instance()
+    gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
 
     # Search both facts and nodes in parallel for comprehensive results
     import asyncio
 
-    facts_task = search_memory(query=query, max_results=10)
-    nodes_task = client.search_nodes(query=query, max_results=10)
+    facts_task = search_memory(query=query, group_id=gid, max_results=10)
+    nodes_task = client.search_nodes(query=query, group_id=gid, max_results=10)
 
     facts, nodes_result = await asyncio.gather(facts_task, nodes_task, return_exceptions=True)
 
