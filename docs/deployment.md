@@ -21,7 +21,7 @@ External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on sa
 │  ├── POST /webhooks/telnyx               │
 │  └── reminder scheduler (background)     │
 │                                          │
-│  SQLite: reminders.db                    │
+│  SQLite: daphne.db (reminders, onboarding, working_memory, local_chunks) │
 └──────────────┬───────────────────────────┘
                │
                ▼

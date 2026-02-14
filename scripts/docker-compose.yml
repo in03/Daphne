@@ -53,12 +53,16 @@ services:
     environment:
       - GOOGLE_API_KEY=${GOOGLE_API_KEY}
       - GRAPHITI_MCP_URL=http://graphiti-mcp:8000/mcp
+      - DATA_DIR=/data
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - TELNYX_API_KEY=${TELNYX_API_KEY:-}
       - TELNYX_PHONE_NUMBER=${TELNYX_PHONE_NUMBER:-}
       - SMS_WEBHOOK_HOST=0.0.0.0
       - SMS_WEBHOOK_PORT=8080
       - CHAT_AUTH_SECRET=${CHAT_AUTH_SECRET:-dev-secret-change-in-production}
       - CHAT_ALLOWED_PHONES=${CHAT_ALLOWED_PHONES:-}
+    volumes:
+      - daphne_data:/data
     depends_on:
       graphiti-mcp:
         condition: service_started
@@ -66,4 +70,6 @@ services:
 
 volumes:
   falkordb_data:
+    driver: local
+  daphne_data:
     driver: local

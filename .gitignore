@@ -35,10 +35,11 @@ ENV/
 # Kamal secrets (copy from .kamal/secrets.example)
 .kamal/secrets
 
-# Database
+# Database (single daphne.db + FAISS index)
 *.db
 *.sqlite
 *.sqlite3
+local_store.faiss
 
 # IDE
 .idea/

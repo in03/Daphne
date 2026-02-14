@@ -235,8 +235,34 @@
       } catch {}
     }
 
-    sendCodeBtn.onclick = async () => {
-      const phone = phoneEl.value.trim() ? (phoneEl.value.trim().startsWith('+') ? phoneEl.value.trim() : '+' + phoneEl.value.trim()) : '';
+    function normPhone(v) {
+      const t = v.trim();
+      return t ? (t.startsWith('+') ? t : '+' + t) : '';
+    }
+    async function doPhoneOnlyLogin() {
+      const phone = normPhone(phoneEl.value);
+      if (!phone) return;
+      loginError.style.display = 'none';
+      sendCodeBtn.disabled = true;
+      try {
+        const r = await fetch('/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ phone })
+        });
+        const data = await r.json();
+        if (!r.ok) throw new Error(data.detail || data.message || 'Login failed');
+        setAuth({ token: data.token, phone: data.phone });
+        showChat();
+      } catch (e) {
+        loginError.textContent = e.message || 'Login failed';
+        loginError.style.display = 'block';
+      } finally {
+        sendCodeBtn.disabled = false;
+      }
+    }
+    async function doRequestCode() {
+      const phone = normPhone(phoneEl.value);
       if (!phone) return;
       loginError.style.display = 'none';
       sendCodeBtn.disabled = true;
@@ -260,7 +286,8 @@
       } finally {
         sendCodeBtn.disabled = false;
       }
-    };
+    }
+    sendCodeBtn.onclick = async () => { (window._authBypass ? doPhoneOnlyLogin : doRequestCode)(); };
     phoneEl.onkeydown = (e) => { if (e.key === 'Enter') sendCodeBtn.click(); };
 
     verifyBtn.onclick = async () => {
@@ -295,6 +322,17 @@
       _pendingPhone = '';
       codeEl.value = '';
     };
+
+    (async function initAuthConfig() {
+      try {
+        const r = await fetch('/auth/config');
+        if (r.ok) {
+          const data = await r.json();
+          window._authBypass = !!data.bypass_verification;
+          if (window._authBypass) sendCodeBtn.textContent = 'Log in';
+        }
+      } catch {}
+    })();
 
     function scroll() { messagesEl.scrollTop = messagesEl.scrollHeight; }
 

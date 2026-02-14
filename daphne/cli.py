@@ -9,7 +9,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.prompt import Prompt
 
-from .agent import get_agent
+from .agent import get_agent, set_session_user_id
 from .config import settings
 from .phone import normalize_phone
 from .working_memory import format_working_memory, get_working_memory
@@ -75,11 +75,13 @@ async def run_chat():
                 continue
 
             if phone:
+                set_session_user_id(phone)
                 instructions = await _build_instructions_for_phone(phone)
                 response = await marvin.say_async(
                     user_input, agent=agent, thread=thread, instructions=instructions
                 )
             else:
+                set_session_user_id("cli")
                 response = await marvin.say_async(user_input, agent=agent, thread=thread)
 
             if response:

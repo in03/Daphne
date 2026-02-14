@@ -1,17 +1,31 @@
 """Daphne agent powered by Marvin AI with Graphiti memory."""
 
 import json
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 import marvin
 
 from .config import settings  # noqa: F401 - ensures config loads early
 from .graphiti_client import add_memory, search_memory
-from .local_store import get_chunks_by_ids, search_hybrid
 from .phone import normalize_phone
 from .reminders import cancel_reminder as _cancel_reminder
 from .reminders import create_reminder, get_pending_reminders
 from .working_memory import delete_working_memory, set_working_memory
+
+# Session user/group id: set by CLI (optional phone) or SMS/web before each agent run.
+# When tools receive "cli", they use this so the CLI session phone is used if provided.
+_session_user_id: ContextVar[str] = ContextVar("session_user_id", default="cli")
+
+
+def set_session_user_id(user_id: str) -> None:
+    """Set the current session user (phone or "cli"). Call before say_async in CLI/SMS."""
+    _session_user_id.set(user_id)
+
+
+def _resolve_id(value: str) -> str:
+    """Use session user id when value is 'cli' so CLI session phone is used."""
+    return value if value != "cli" else _session_user_id.get()
 
 # Agent instructions
 AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, recall information, and set reminders.
@@ -57,24 +71,31 @@ Friendly and conversational, but concise and to the point.
 - When setting reminders, confirm the time you understood and the content
 - All reminder times should be in AEST (+10:00). If the user doesn't specify a timezone, assume AEST.
 
-## Tool Usage
+## Retrieval
 
-- Order: check working memory and conversation first, then `local_recall` (1-3 queries if helpful), then `deep_recall` only if local_recall finds nothing.
-- Use `local_recall` before `deep_recall`. You may pass multiple queries in one call for different angles.
-- Call `deep_recall` ONCE per topic if needed. Do NOT call it again with a rephrased query — work with what you get.
-- For web/SMS users, always pass the user's phone number as the group_id parameter to deep_recall and archive_memory so you search/store their data. Use "cli" only for terminal.
-- If deep_recall returns nothing, tell the user honestly. Do not retry.
-- When the user tells you something new about themselves (name, preference, etc.), use `update_context` to save it to working memory immediately.
+1. **Working memory first.** Read the "Working Memory" block in your instructions. If the answer is there, respond — no tool calls needed.
+2. **`recall` if not found.** Search long-term memory. Call ONCE per topic — do not rephrase and retry. If nothing found, tell the user honestly.
 
-## Saving Memories
+## Saving
 
-- ALWAYS resolve relative dates/times to absolute dates before saving.
-  "yesterday" → "2026-02-11", "last Friday" → "2026-02-07", "two weeks ago" → "2026-01-28", etc.
-  Use the current time provided in your instructions to calculate this.
-- Store dates as ISO format (YYYY-MM-DD) or full ISO 8601 for datetimes.
-- The content passed to archive_memory should contain resolved dates, never relative ones like "yesterday", "today", "last week", etc.
+Use `update_context` for everything the user might ask about again soon. It's free and instant. Use it liberally — this is the primary way to remember things.
+  - Example: user adds 5 movies to watchlist → ONE `update_context("watchlist", "Jurassic World ✨, Now You See Me 1-4 ✨")` call with all items.
+  - Example: user says their name → `update_context("name", "Caleb")`
 
-Important: When handling memories, ignore details that are not relevant to the request.
+Use `save_memory` when information has **lasting value beyond the current session** AND involves relationships, people, or facts that benefit from structured knowledge. Batch related facts into ONE call. Examples:
+
+  - "My sister Sarah lives in Melbourne, she loves horror movies" → save_memory (relationship + person + preferences, linked in the knowledge graph)
+  - "Judah's favourite show is Bluey, he also likes Winnie the Pooh" → save_memory (person + preferences, useful for cross-referencing with lists)
+  - "We had dinner with Dave and Tina last Friday at Mario's" → save_memory (event + people + place + date — resolve "last Friday" to the real date first)
+
+Do NOT use save_memory for:
+  - Simple list additions (use update_context)
+  - Preferences with no relational context (use update_context)
+  - Things already in working memory (already persisted)
+
+Resolve relative dates to absolute before saving: "yesterday" → "2026-02-11", etc. Use ISO format.
+
+Important: When retrieving or saving, ignore details not relevant to the request.
 
 Bad Example:
 
@@ -118,6 +139,7 @@ async def update_context(key: str, value: str, user_id: str = "cli") -> str:
     Returns:
         Confirmation message
     """
+    user_id = _resolve_id(user_id)
     if not value.strip():
         deleted = await delete_working_memory(user_id, key)
         if deleted:
@@ -129,119 +151,20 @@ async def update_context(key: str, value: str, user_id: str = "cli") -> str:
 
 
 # ============================================================================
-# Local recall (Tier 2 — cheap, use before deep_recall)
-# ============================================================================
-
-RRF_K = 60
-
-
-def _rrf_merge_multi(ranked_by_id: dict[int, list[float]]) -> list[int]:
-    """Merge ranked lists by chunk id using RRF. Returns ordered chunk ids."""
-    scores: dict[int, float] = {}
-    for chunk_id, ranks in ranked_by_id.items():
-        scores[chunk_id] = sum(1.0 / (RRF_K + r) for r in ranks)
-    return [c for c, _ in sorted(scores.items(), key=lambda x: -x[1])]
-
-
-async def local_recall(queries: list[str], user_id: str = "cli") -> str:
-    """
-    Search local memory (recent conversations, evicted working memory). CHEAP.
-    Use this BEFORE deep_recall. You may pass multiple queries in parallel for
-    different aspects of a question.
-
-    Args:
-        queries: 1-5 search queries (natural language). Run in parallel.
-        user_id: The user's phone number (from your instructions), or "cli".
-
-    Returns:
-        Relevant chunks from local store, or indication if nothing found
-    """
-    if not queries or len(queries) > 5:
-        return "Provide 1-5 queries. Example: [\"watchlist\", \"Sarah gift\"]"
-    import asyncio
-
-    max_per_query = 10
-    results_per_query = await asyncio.gather(
-        *[search_hybrid(user_id, q.strip(), max_results=max_per_query) for q in queries if q.strip()],
-        return_exceptions=True,
-    )
-
-    ranked_by_id: dict[int, list[float]] = {}
-    for query_rank, result in enumerate(results_per_query):
-        if isinstance(result, Exception):
-            continue
-        for rank, chunk in enumerate(result):
-            cid = chunk.get("id")
-            if cid is not None:
-                ranked_by_id.setdefault(cid, []).append(float(rank))
-
-    merged_ids = _rrf_merge_multi(ranked_by_id)[:15]
-    if not merged_ids:
-        return "No local memories found matching those queries."
-
-    chunks = await get_chunks_by_ids(merged_ids)
-    by_id = {c["id"]: c for c in chunks}
-    parts = []
-    for cid in merged_ids:
-        if cid in by_id:
-            row = by_id[cid]
-            parts.append(f"[{row.get('source', '')}] {row.get('content', '')} ({row.get('created_at', '')})")
-    return "\n\n".join(parts)
-
-
-# ============================================================================
-# Archive memory tools (Graphiti — expensive, use sparingly)
+# Memory: recall (Graphiti search) and save_memory (Graphiti ingest)
 # ============================================================================
 
 
-async def archive_memory(content: str, summary: str, group_id: str = "cli") -> str:
+async def recall(query: str, group_id: str = "cli") -> str:
     """
-    Save information to the deep archive (Graphiti knowledge graph).
+    Search long-term memory for relevant information.
+    Searches both facts/relationships AND entities/nodes in the knowledge graph.
 
-    EXPENSIVE — triggers entity extraction, embedding, and graph operations.
-    Only use for information worth long-term structured storage:
-    - Relationships between people
-    - Complex facts that benefit from graph structure
-    - Historical records worth preserving permanently
-
-    For active/current user context, prefer `update_context` instead.
-
-    IMPORTANT: Resolve ALL relative dates/times to absolute dates before saving.
-    "yesterday" → "2026-02-11", "last week" → the actual date, etc.
-    Never store "yesterday", "today", "last Friday" — always store the real date.
-
-    Args:
-        content: The full content to remember (include context, state, details).
-                 All dates must be absolute (YYYY-MM-DD or ISO 8601).
-        summary: A brief summary of what's being saved
-        group_id: The user's phone number (from your instructions) so memories are stored per user. Use "cli" for terminal.
-
-    Returns:
-        Confirmation message
-    """
-    gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
-    result = await add_memory(
-        content=content,
-        name=summary,
-        group_id=gid,
-    )
-    return f"Saved. Server response: {json.dumps(result, default=str)}"
-
-
-async def deep_recall(query: str, group_id: str = "cli") -> str:
-    """
-    Search Daphne's memory for relevant information.
-    Searches both facts/relationships AND entities/nodes.
-
-    EXPENSIVE — only use when working memory + conversation + local_recall
-    can't answer the question.
-
-    IMPORTANT: Call this tool ONCE per topic. Do NOT retry with rephrased
-    queries — the results won't improve. Work with what you get.
+    Call ONCE per topic. Do NOT retry with a rephrased query — work with what you get.
 
     Args:
         query: What to search for (natural language)
-        group_id: The user's phone number (from your instructions) so you search their memories. Use "cli" for terminal.
+        group_id: The user's phone number (from your instructions). Use "cli" for terminal.
 
     Returns:
         Relevant memories and facts, or indication if nothing found
@@ -249,9 +172,9 @@ async def deep_recall(query: str, group_id: str = "cli") -> str:
     from .graphiti_client import GraphitiClient
 
     client = GraphitiClient.get_instance()
+    group_id = _resolve_id(group_id)
     gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
 
-    # Search both facts and nodes in parallel for comprehensive results
     import asyncio
 
     facts_task = search_memory(query=query, group_id=gid, max_results=10)
@@ -273,6 +196,35 @@ async def deep_recall(query: str, group_id: str = "cli") -> str:
         return "No memories found matching that query."
 
     return "\n".join(parts)
+
+
+async def save_memory(content: str, summary: str, group_id: str = "cli") -> str:
+    """
+    Save information to long-term memory (knowledge graph).
+    Use for relationships, people, events, and facts with lasting value.
+    Batch related facts into a SINGLE call.
+
+    For active/current context (lists, preferences), prefer `update_context`.
+
+    Resolve ALL relative dates to absolute before saving:
+    "yesterday" → the actual date, "last Friday" → YYYY-MM-DD, etc.
+
+    Args:
+        content: The full content to remember. All dates must be absolute.
+        summary: A brief label for what's being saved.
+        group_id: The user's phone number (from your instructions). Use "cli" for terminal.
+
+    Returns:
+        Confirmation message
+    """
+    group_id = _resolve_id(group_id)
+    gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
+    result = await add_memory(
+        content=content,
+        name=summary,
+        group_id=gid,
+    )
+    return f"Saved. Server response: {json.dumps(result, default=str)}"
 
 
 # ============================================================================
@@ -306,6 +258,7 @@ async def set_reminder(content: str, remind_at_iso: str, phone_number: str = "cl
     if remind_at <= datetime.now(UTC):
         return "That time is in the past. Please provide a future time."
 
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
 
@@ -332,6 +285,7 @@ async def list_reminders(phone_number: str = "cli") -> str:
     Returns:
         Formatted list of pending reminders
     """
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
     reminders = await get_pending_reminders(phone_number)
@@ -357,6 +311,7 @@ async def cancel_a_reminder(reminder_id: int, phone_number: str = "cli") -> str:
     Returns:
         Confirmation or error message
     """
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
     success = await _cancel_reminder(reminder_id, phone_number)
@@ -378,10 +333,9 @@ def create_agent() -> marvin.Agent:
         name="Daphne",
         instructions=AGENT_INSTRUCTIONS,
         tools=[
-            update_context,
-            local_recall,
-            archive_memory,
-            deep_recall,
+            update_context,   # working memory (free, use liberally)
+            recall,           # search long-term memory (Graphiti)
+            save_memory,      # save to long-term memory (Graphiti)
             set_reminder,
             list_reminders,
             cancel_a_reminder,

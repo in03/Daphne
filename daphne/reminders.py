@@ -7,24 +7,14 @@ No external dependencies beyond aiosqlite and Telnyx.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from enum import Enum
-from pathlib import Path
-
-import aiosqlite
 
 from .config import settings
+from .db import get_db, init_db
 from .phone import normalize_phone
 
 logger = logging.getLogger(__name__)
-
-# Database location - configurable via DAPHNE_DATA_DIR
-if settings.data_dir:
-    DB_PATH = Path(settings.data_dir) / "reminders.db"
-else:
-    DB_PATH = Path(__file__).parent.parent / "reminders.db"
 
 
 class ReminderStatus(str, Enum):
@@ -34,57 +24,14 @@ class ReminderStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
-# ============================================================================
-# Database
-# ============================================================================
-
-
-@asynccontextmanager
-async def _get_db() -> AsyncIterator[aiosqlite.Connection]:
-    """Get a database connection as an async context manager."""
-    db = await aiosqlite.connect(DB_PATH)
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA journal_mode=WAL")
-    try:
-        yield db
-    finally:
-        await db.close()
-
-
-async def init_db():
-    """Create the reminders and onboarding tables if they don't exist."""
-    async with _get_db() as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                phone_number TEXT NOT NULL,
-                content TEXT NOT NULL,
-                remind_at TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at TEXT NOT NULL DEFAULT (datetime('now')),
-                sent_at TEXT,
-                error TEXT
-            )
-        """)
-        await db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_reminders_due
-            ON reminders (status, remind_at)
-        """)
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS onboarding (
-                phone_number TEXT PRIMARY KEY,
-                completed_at TEXT NOT NULL DEFAULT (datetime('now'))
-            )
-        """)
-        await db.commit()
-    logger.info(f"Reminders DB initialized at {DB_PATH}")
+# init_db() lives in .db and creates reminders + onboarding + working_memory + local_chunks
 
 
 async def is_onboarding_complete(phone_number: str) -> bool:
     """Check if user has completed onboarding (sent their first message)."""
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
-    async with _get_db() as db:
+    async with get_db() as db:
         cursor = await db.execute(
             "SELECT 1 FROM onboarding WHERE phone_number = ?",
             (phone_number,),
@@ -96,7 +43,7 @@ async def mark_onboarding_complete(phone_number: str) -> None:
     """Mark onboarding as complete for this user."""
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
-    async with _get_db() as db:
+    async with get_db() as db:
         await db.execute(
             """
             INSERT INTO onboarding (phone_number) VALUES (?)
@@ -121,7 +68,7 @@ async def create_reminder(phone_number: str, content: str, remind_at: datetime) 
     """
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
-    async with _get_db() as db:
+    async with get_db() as db:
         cursor = await db.execute(
             "INSERT INTO reminders (phone_number, content, remind_at) VALUES (?, ?, ?)",
             (phone_number, content, remind_at.isoformat()),
@@ -143,7 +90,7 @@ async def get_pending_reminders(phone_number: str | None = None) -> list[dict]:
     """Get pending reminders, optionally filtered by phone number."""
     if phone_number and phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
-    async with _get_db() as db:
+    async with get_db() as db:
         if phone_number:
             cursor = await db.execute(
                 "SELECT * FROM reminders WHERE status = ? AND phone_number = ? ORDER BY remind_at",
@@ -161,7 +108,7 @@ async def get_pending_reminders(phone_number: str | None = None) -> list[dict]:
 async def get_due_reminders() -> list[dict]:
     """Get all reminders that are due now."""
     now = datetime.now(UTC).isoformat()
-    async with _get_db() as db:
+    async with get_db() as db:
         cursor = await db.execute(
             "SELECT * FROM reminders WHERE status = ? AND remind_at <= ?",
             (ReminderStatus.PENDING.value, now),
@@ -172,7 +119,7 @@ async def get_due_reminders() -> list[dict]:
 
 async def mark_sent(reminder_id: int):
     """Mark a reminder as sent."""
-    async with _get_db() as db:
+    async with get_db() as db:
         await db.execute(
             "UPDATE reminders SET status = ?, sent_at = datetime('now') WHERE id = ?",
             (ReminderStatus.SENT.value, reminder_id),
@@ -182,7 +129,7 @@ async def mark_sent(reminder_id: int):
 
 async def mark_failed(reminder_id: int, error: str):
     """Mark a reminder as failed."""
-    async with _get_db() as db:
+    async with get_db() as db:
         await db.execute(
             "UPDATE reminders SET status = ?, error = ? WHERE id = ?",
             (ReminderStatus.FAILED.value, error, reminder_id),
@@ -198,7 +145,7 @@ async def cancel_reminder(reminder_id: int, phone_number: str) -> bool:
     """
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
-    async with _get_db() as db:
+    async with get_db() as db:
         cursor = await db.execute(
             "UPDATE reminders SET status = ? WHERE id = ? AND phone_number = ? AND status = ?",
             (ReminderStatus.CANCELLED.value, reminder_id, phone_number, ReminderStatus.PENDING.value),

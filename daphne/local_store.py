@@ -1,21 +1,18 @@
 """
 Tier 2 local recall: hybrid search (FAISS + SQLite FTS5) with RRF merge.
 
-Stores conversation turns and evicted working memory. Used by local_recall
-before hitting Graphiti. Embeddings via OpenAI text-embedding-3-small.
+Uses shared daphne.db (local_chunks table). FAISS index stays in local_store.faiss.
 """
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import datetime, UTC
 from pathlib import Path
 
-import aiosqlite
 import numpy as np
 
 from .config import settings
+from .db import get_db, init_db
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +20,8 @@ EMBEDDING_DIM = 1536
 RRF_K = 60
 
 if settings.data_dir:
-    LOCAL_STORE_DB_PATH = Path(settings.data_dir) / "local_store.db"
     FAISS_INDEX_PATH = Path(settings.data_dir) / "local_store.faiss"
 else:
-    LOCAL_STORE_DB_PATH = Path(__file__).parent.parent / "local_store.db"
     FAISS_INDEX_PATH = Path(__file__).parent.parent / "local_store.faiss"
 
 _faiss_lock = asyncio.Lock()
@@ -76,77 +71,28 @@ def _save_faiss() -> None:
         faiss.write_index(_faiss_index, str(FAISS_INDEX_PATH))
 
 
-@asynccontextmanager
-async def _get_db() -> AsyncIterator[aiosqlite.Connection]:
-    db = await aiosqlite.connect(LOCAL_STORE_DB_PATH)
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA journal_mode=WAL")
-    try:
-        yield db
-    finally:
-        await db.close()
-
-
 async def init_local_store() -> None:
-    """Create tables and FTS5. Rebuild FAISS row->chunk_id mapping from DB."""
+    """Ensure shared DB tables exist, then load FAISS and rebuild row->chunk_id mapping."""
     import faiss
 
     global _faiss_index, _faiss_row_to_chunk_id
 
-    async with _get_db() as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS local_chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id TEXT NOT NULL,
-                source TEXT NOT NULL,
-                content TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                faiss_row_id INTEGER
-            )
-        """)
-        await db.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS local_chunks_fts USING fts5(
-                user_id,
-                content,
-                content='local_chunks',
-                content_rowid='id'
-            )
-        """)
-        # Triggers to keep FTS in sync
-        await db.execute("""
-            CREATE TRIGGER IF NOT EXISTS local_chunks_ai AFTER INSERT ON local_chunks BEGIN
-                INSERT INTO local_chunks_fts(rowid, user_id, content) VALUES (new.id, new.user_id, new.content);
-            END
-        """)
-        await db.execute("""
-            CREATE TRIGGER IF NOT EXISTS local_chunks_ad AFTER DELETE ON local_chunks BEGIN
-                INSERT INTO local_chunks_fts(local_chunks_fts, rowid, user_id, content) VALUES ('delete', old.id, old.user_id, old.content);
-            END
-        """)
-        await db.execute("""
-            CREATE TRIGGER IF NOT EXISTS local_chunks_au AFTER UPDATE ON local_chunks BEGIN
-                INSERT INTO local_chunks_fts(local_chunks_fts, rowid, user_id, content) VALUES ('delete', old.id, old.user_id, old.content);
-                INSERT INTO local_chunks_fts(rowid, user_id, content) VALUES (new.id, new.user_id, new.content);
-            END
-        """)
-        await db.commit()
+    await init_db()
 
-    # Load FAISS and rebuild row->chunk_id mapping from DB
-    global _faiss_index, _faiss_row_to_chunk_id
     async with _faiss_lock:
         if FAISS_INDEX_PATH.exists():
             _faiss_index = faiss.read_index(str(FAISS_INDEX_PATH))
         else:
             _faiss_index = faiss.IndexFlatL2(EMBEDDING_DIM)
         _faiss_row_to_chunk_id = []
-        async with _get_db() as db:
+        async with get_db() as db:
             cursor = await db.execute(
                 "SELECT id FROM local_chunks WHERE faiss_row_id IS NOT NULL ORDER BY faiss_row_id"
             )
             rows = await cursor.fetchall()
             _faiss_row_to_chunk_id = [r["id"] for r in rows]
 
-    logger.info(f"Local store initialized at {LOCAL_STORE_DB_PATH}")
+    logger.info("Local store initialized (daphne.db + FAISS)")
 
 
 async def _add_chunk(user_id: str, source: str, content: str) -> int:
@@ -159,7 +105,7 @@ async def _add_chunk(user_id: str, source: str, content: str) -> int:
 
     global _faiss_row_to_chunk_id
     async with _faiss_lock:
-        async with _get_db() as db:
+        async with get_db() as db:
             await db.execute(
                 """
                 INSERT INTO local_chunks (user_id, source, content, created_at)
@@ -178,7 +124,7 @@ async def _add_chunk(user_id: str, source: str, content: str) -> int:
         _faiss_row_to_chunk_id.append(chunk_id)
         _save_faiss()
 
-        async with _get_db() as db:
+        async with get_db() as db:
             await db.execute(
                 "UPDATE local_chunks SET faiss_row_id = ? WHERE id = ?",
                 (row_id, chunk_id),
@@ -233,7 +179,7 @@ async def search_hybrid(
         match_expr = "content:" + query.replace('"', '""') if query.strip() else ""
         if not match_expr:
             return []
-        async with _get_db() as db:
+        async with get_db() as db:
             cursor = await db.execute(
                 """
                 SELECT rowid FROM local_chunks_fts
@@ -259,7 +205,7 @@ async def search_hybrid(
             k = min(max_results * 2, idx.ntotal)
             distances, row_ids = idx.search(vec, k)
 
-        async with _get_db() as db:
+        async with get_db() as db:
             chunk_ids = []
             for row_id in row_ids[0]:
                 if row_id < 0 or row_id >= len(_faiss_row_to_chunk_id):
@@ -298,7 +244,7 @@ async def search_hybrid(
     if not merged_ids:
         return []
 
-    async with _get_db() as db:
+    async with get_db() as db:
         placeholders = ",".join("?" * len(merged_ids))
         cursor = await db.execute(
             f"SELECT id, user_id, source, content, created_at FROM local_chunks WHERE id IN ({placeholders})",
@@ -314,7 +260,7 @@ async def get_chunks_by_ids(chunk_ids: list[int]) -> list[dict]:
     if not chunk_ids:
         return []
     await init_local_store()
-    async with _get_db() as db:
+    async with get_db() as db:
         placeholders = ",".join("?" * len(chunk_ids))
         cursor = await db.execute(
             f"SELECT id, user_id, source, content, created_at FROM local_chunks WHERE id IN ({placeholders})",

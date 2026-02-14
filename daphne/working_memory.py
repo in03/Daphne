@@ -1,61 +1,20 @@
 """
 Working memory: lightweight per-user key-value store for active context.
 
-Stored in SQLite (memory.db), separate from reminders.db.
-Zero LLM cost -- the agent reads/writes structured context directly.
-This sits between conversation history and Graphiti (archival).
+Stored in shared daphne.db (working_memory table). Zero LLM cost.
 """
 
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from datetime import datetime, UTC
-from pathlib import Path
 
-import aiosqlite
-
-from .config import settings
+from .db import get_db, init_db
 
 logger = logging.getLogger(__name__)
 
-# Separate database from reminders for clean separation of concerns
-if settings.data_dir:
-    MEMORY_DB_PATH = Path(settings.data_dir) / "memory.db"
-else:
-    MEMORY_DB_PATH = Path(__file__).parent.parent / "memory.db"
 
-
-# ============================================================================
-# Database
-# ============================================================================
-
-
-@asynccontextmanager
-async def _get_db() -> AsyncIterator[aiosqlite.Connection]:
-    """Get a database connection as an async context manager."""
-    db = await aiosqlite.connect(MEMORY_DB_PATH)
-    db.row_factory = aiosqlite.Row
-    await db.execute("PRAGMA journal_mode=WAL")
-    try:
-        yield db
-    finally:
-        await db.close()
-
-
-async def init_memory_db():
-    """Create the working_memory table if it doesn't exist."""
-    async with _get_db() as db:
-        await db.execute("""
-            CREATE TABLE IF NOT EXISTS working_memory (
-                user_id TEXT NOT NULL,
-                key TEXT NOT NULL,
-                value TEXT NOT NULL,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                PRIMARY KEY (user_id, key)
-            )
-        """)
-        await db.commit()
-    logger.info(f"Working memory DB initialized at {MEMORY_DB_PATH}")
+async def _ensure_db():
+    """Ensure shared DB and tables exist (idempotent)."""
+    await init_db()
 
 
 # ============================================================================
@@ -70,8 +29,8 @@ async def get_working_memory(user_id: str) -> dict[str, str]:
     Returns:
         Dict mapping keys to values, ordered by most recently updated.
     """
-    await init_memory_db()
-    async with _get_db() as db:
+    await _ensure_db()
+    async with get_db() as db:
         cursor = await db.execute(
             "SELECT key, value FROM working_memory WHERE user_id = ? ORDER BY updated_at DESC",
             (user_id,),
@@ -86,13 +45,13 @@ async def set_working_memory(user_id: str, key: str, value: str) -> None:
 
     If value is empty, the key is deleted instead.
     """
-    await init_memory_db()
+    await _ensure_db()
 
     if not value.strip():
         await delete_working_memory(user_id, key)
         return
 
-    async with _get_db() as db:
+    async with get_db() as db:
         await db.execute(
             """
             INSERT INTO working_memory (user_id, key, value, updated_at)
@@ -105,41 +64,6 @@ async def set_working_memory(user_id: str, key: str, value: str) -> None:
         )
         await db.commit()
 
-    # Automatic eviction: when key count exceeds threshold, move oldest to local store
-    threshold = settings.working_memory_eviction_threshold
-    async with _get_db() as db:
-        cursor = await db.execute(
-            "SELECT COUNT(*) FROM working_memory WHERE user_id = ?",
-            (user_id,),
-        )
-        row = await cursor.fetchone()
-        count = row[0] if row else 0
-
-    if count > threshold:
-        evict_count = min(5, count - (threshold - 5))
-        if evict_count <= 0:
-            evict_count = 1
-        async with _get_db() as db:
-            cursor = await db.execute(
-                """
-                SELECT key, value FROM working_memory
-                WHERE user_id = ?
-                ORDER BY updated_at ASC
-                LIMIT ?
-                """,
-                (user_id, evict_count),
-            )
-            to_evict = await cursor.fetchall()
-        from .local_store import ingest_evicted_working_memory
-
-        for row in to_evict:
-            try:
-                await ingest_evicted_working_memory(user_id, row["key"], row["value"])
-                await delete_working_memory(user_id, row["key"])
-                logger.info(f"[{user_id}] Evicted working memory key to local store: {row['key']}")
-            except Exception as e:
-                logger.warning(f"Eviction failed for {row['key']}: {e}")
-
     logger.debug(f"[{user_id}] Working memory set: {key}")
 
 
@@ -150,8 +74,8 @@ async def delete_working_memory(user_id: str, key: str) -> bool:
     Returns:
         True if the key existed and was deleted.
     """
-    await init_memory_db()
-    async with _get_db() as db:
+    await _ensure_db()
+    async with get_db() as db:
         cursor = await db.execute(
             "DELETE FROM working_memory WHERE user_id = ? AND key = ?",
             (user_id, key),

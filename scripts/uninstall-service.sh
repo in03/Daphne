@@ -37,7 +37,7 @@ rm -f /etc/systemd/system/daphne.service
 systemctl daemon-reload
 
 # Ask about data
-read -p "Remove $INSTALL_DIR (includes .env and reminders.db)? [y/N] " -n 1 -r
+read -p "Remove $INSTALL_DIR (includes .env and daphne.db)? [y/N] " -n 1 -r
 echo
 if [[ $REPLY =~ ^[Yy]$ ]]; then
     rm -rf "$INSTALL_DIR"

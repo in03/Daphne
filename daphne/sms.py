@@ -31,14 +31,21 @@ from marvin.engine.events import ToolCallEvent, ToolResultEvent
 from marvin.handlers.handlers import AsyncHandler
 from pydantic import BaseModel
 
-from .agent import get_agent
+from .agent import get_agent, set_session_user_id
 from .config import settings
-from .conversation_handler import ConversationLogHandler
 from .phone import normalize_phone
 from .reminders import ReminderScheduler, is_onboarding_complete, mark_onboarding_complete
 from .working_memory import format_working_memory, get_working_memory
 
 logger = logging.getLogger(__name__)
+
+# Override for --bypass-verification CLI flag (takes precedence over env)
+_bypass_verification: bool = False
+
+
+def _is_bypass_verification() -> bool:
+    """True if phone-only login is allowed (env or --bypass-verification)."""
+    return settings.chat_auth_bypass_verification or _bypass_verification
 
 # Token validity: 30 days
 TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
@@ -258,6 +265,7 @@ class SMSHandler:
         thread = self.get_thread(phone_number)
 
         try:
+            set_session_user_id(phone_number)
             instructions = await self._build_instructions(phone_number)
             response = await asyncio.wait_for(
                 marvin.say_async(
@@ -265,7 +273,6 @@ class SMSHandler:
                     agent=agent,
                     thread=thread,
                     instructions=instructions,
-                    handlers=[ConversationLogHandler(phone_number)],
                 ),
                 timeout=120,
             )
@@ -366,6 +373,35 @@ class VerifyRequest(BaseModel):
 
 class ChatRequest(BaseModel):
     message: str
+
+
+@app.get("/auth/config")
+async def auth_config() -> dict:
+    """Return auth config for the frontend (e.g. whether to show code step or phone-only login)."""
+    return {"bypass_verification": _is_bypass_verification()}
+
+
+@app.post("/auth/login")
+async def auth_login(req: AuthRequest) -> dict:
+    """
+    Phone-only login when bypass_verification is enabled. Returns token without sending a code.
+    When bypass is disabled, returns 403.
+    """
+    if not _is_bypass_verification():
+        raise HTTPException(403, "Phone-only login is disabled")
+
+    phone = normalize_phone(req.phone.strip())
+    if not phone:
+        raise HTTPException(400, "Invalid phone number")
+    if not settings.is_phone_allowed(phone):
+        raise HTTPException(403, "Phone number not authorized")
+
+    token = _make_token(phone)
+    show_onboarding = not await is_onboarding_complete(phone)
+    out = {"token": token, "phone": phone, "show_onboarding": show_onboarding}
+    if show_onboarding:
+        out["onboarding_message"] = ONBOARDING_MESSAGE
+    return out
 
 
 @app.post("/auth/request-code")
@@ -518,7 +554,6 @@ async def chat_stream(req: ChatRequest, request: Request):
         thread = _handler.get_thread(phone)
 
         instructions = await _handler._build_instructions(phone)
-        log_handler = ConversationLogHandler(phone)
 
         # Run agent in background task so we can stream events as they arrive
         response_text = ""
@@ -527,13 +562,14 @@ async def chat_stream(req: ChatRequest, request: Request):
         async def run_agent():
             nonlocal response_text, error_text
             try:
+                set_session_user_id(phone)
                 result = await asyncio.wait_for(
                     marvin.say_async(
                         req.message.strip(),
                         agent=agent,
                         thread=thread,
                         instructions=instructions,
-                        handlers=[handler, log_handler],
+                        handlers=[handler],
                     ),
                     timeout=120,
                 )
@@ -663,8 +699,21 @@ async def health_check():
 
 
 def run_server(host: str | None = None, port: int | None = None):
-    """Run the SMS webhook server."""
+    """Run the SMS webhook server. Use --bypass-verification to allow phone-only login."""
+    import argparse
+    import sys
     import uvicorn
+
+    global _bypass_verification
+    parser = argparse.ArgumentParser(description="Daphne SMS webhook and web chat")
+    parser.add_argument(
+        "--bypass-verification",
+        action="store_true",
+        help="Allow phone-only login (no SMS code); number alone is enough to log in",
+    )
+    args, argv = parser.parse_known_args(sys.argv[1:])
+    if args.bypass_verification:
+        _bypass_verification = True
 
     logging.basicConfig(
         level=logging.INFO,
@@ -676,6 +725,8 @@ def run_server(host: str | None = None, port: int | None = None):
 
     logger.info(f"Starting Daphne SMS webhook on {host}:{port}")
     logger.info(f"Graphiti MCP: {settings.graphiti_mcp_url}")
+    if _is_bypass_verification():
+        logger.warning("Auth bypass enabled: phone-only login (no verification code)")
 
     uvicorn.run(app, host=host, port=port)
 

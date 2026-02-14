@@ -54,8 +54,8 @@ class Settings(BaseSettings):
     sms_webhook_host: str = Field(default="0.0.0.0", description="SMS webhook server host")
     sms_webhook_port: int = Field(default=8080, description="SMS webhook server port")
 
-    # Data directory for SQLite (reminders, onboarding). Default: project root.
-    data_dir: str | None = Field(default=None, description="Directory for reminders.db (env: DATA_DIR)")
+    # Data directory for SQLite (daphne.db). Default: project root.
+    data_dir: str | None = Field(default=None, description="Directory for daphne.db (env: DATA_DIR)")
 
     # Chat frontend auth (token signing secret - set for production)
     chat_auth_secret: str = Field(
@@ -68,6 +68,12 @@ class Settings(BaseSettings):
     chat_allowed_phones: str = Field(
         default="",
         description="Comma-separated whitelist of phone numbers for chat auth",
+    )
+
+    # When true, chat login accepts phone only (no SMS code). Use for dev or trusted networks.
+    chat_auth_bypass_verification: bool = Field(
+        default=False,
+        description="Allow phone-only login without verification code (env: CHAT_AUTH_BYPASS_VERIFICATION)",
     )
 
     def is_phone_allowed(self, phone: str) -> bool:

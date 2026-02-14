@@ -13,5 +13,10 @@ COPY daphne/ ./daphne/
 # Install dependencies (include sms extra for daphne-sms: FastAPI, uvicorn)
 RUN uv pip install --system ".[sms]"
 
+# Persistent data: daphne.db (reminders, onboarding, working_memory, local_chunks) + local_store.faiss
+ENV DATA_DIR=/data
+RUN mkdir -p /data
+VOLUME /data
+
 # Default: daphne-sms for deployment. Override for CLI: docker run ... daphne
 CMD ["daphne-sms"]
