@@ -1,6 +1,7 @@
 """Daphne agent powered by Marvin AI with Graphiti memory."""
 
 import json
+from contextvars import ContextVar
 from datetime import UTC, datetime
 
 import marvin
@@ -12,6 +13,20 @@ from .phone import normalize_phone
 from .reminders import cancel_reminder as _cancel_reminder
 from .reminders import create_reminder, get_pending_reminders
 from .working_memory import delete_working_memory, set_working_memory
+
+# Session user/group id: set by CLI (optional phone) or SMS/web before each agent run.
+# When tools receive "cli", they use this so the correct user/group is used.
+_session_user_id: ContextVar[str] = ContextVar("session_user_id", default="cli")
+
+
+def set_session_user_id(user_id: str) -> None:
+    """Set the current session user (phone or "cli"). Call before say_async in CLI/SMS."""
+    _session_user_id.set(user_id)
+
+
+def _resolve_id(value: str) -> str:
+    """Use session user id when value is 'cli' so webapp/CLI session phone is used."""
+    return value if value != "cli" else _session_user_id.get()
 
 # Agent instructions
 AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, recall information, and set reminders.
@@ -118,6 +133,7 @@ async def update_context(key: str, value: str, user_id: str = "cli") -> str:
     Returns:
         Confirmation message
     """
+    user_id = _resolve_id(user_id)
     if not value.strip():
         deleted = await delete_working_memory(user_id, key)
         if deleted:
@@ -156,6 +172,7 @@ async def local_recall(queries: list[str], user_id: str = "cli") -> str:
     Returns:
         Relevant chunks from local store, or indication if nothing found
     """
+    user_id = _resolve_id(user_id)
     if not queries or len(queries) > 5:
         return "Provide 1-5 queries. Example: [\"watchlist\", \"Sarah gift\"]"
     import asyncio
@@ -219,6 +236,7 @@ async def archive_memory(content: str, summary: str, group_id: str = "cli") -> s
     Returns:
         Confirmation message
     """
+    group_id = _resolve_id(group_id)
     gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
     result = await add_memory(
         content=content,
@@ -249,6 +267,7 @@ async def deep_recall(query: str, group_id: str = "cli") -> str:
     from .graphiti_client import GraphitiClient
 
     client = GraphitiClient.get_instance()
+    group_id = _resolve_id(group_id)
     gid = None if group_id == "cli" else (normalize_phone(group_id) or group_id)
 
     # Search both facts and nodes in parallel for comprehensive results
@@ -306,6 +325,7 @@ async def set_reminder(content: str, remind_at_iso: str, phone_number: str = "cl
     if remind_at <= datetime.now(UTC):
         return "That time is in the past. Please provide a future time."
 
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
 
@@ -332,6 +352,7 @@ async def list_reminders(phone_number: str = "cli") -> str:
     Returns:
         Formatted list of pending reminders
     """
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
     reminders = await get_pending_reminders(phone_number)
@@ -357,6 +378,7 @@ async def cancel_a_reminder(reminder_id: int, phone_number: str = "cli") -> str:
     Returns:
         Confirmation or error message
     """
+    phone_number = _resolve_id(phone_number)
     if phone_number != "cli":
         phone_number = normalize_phone(phone_number) or phone_number
     success = await _cancel_reminder(reminder_id, phone_number)

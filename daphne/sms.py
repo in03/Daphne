@@ -31,7 +31,7 @@ from marvin.engine.events import ToolCallEvent, ToolResultEvent
 from marvin.handlers.handlers import AsyncHandler
 from pydantic import BaseModel
 
-from .agent import get_agent
+from .agent import get_agent, set_session_user_id
 from .config import settings
 from .conversation_handler import ConversationLogHandler
 from .phone import normalize_phone
@@ -258,6 +258,7 @@ class SMSHandler:
         thread = self.get_thread(phone_number)
 
         try:
+            set_session_user_id(phone_number)
             instructions = await self._build_instructions(phone_number)
             response = await asyncio.wait_for(
                 marvin.say_async(
@@ -527,6 +528,7 @@ async def chat_stream(req: ChatRequest, request: Request):
         async def run_agent():
             nonlocal response_text, error_text
             try:
+                set_session_user_id(phone)
                 result = await asyncio.wait_for(
                     marvin.say_async(
                         req.message.strip(),
