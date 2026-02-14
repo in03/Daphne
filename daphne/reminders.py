@@ -20,7 +20,7 @@ from .phone import normalize_phone
 
 logger = logging.getLogger(__name__)
 
-# Database location - configurable via DAPHNE_DATA_DIR
+# Database location - configurable via DATA_DIR
 if settings.data_dir:
     DB_PATH = Path(settings.data_dir) / "reminders.db"
 else:

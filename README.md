@@ -144,6 +144,20 @@ source venv/bin/activate
 pip install -e .
 ```
 
+## Memory architecture (Marvin + Graphiti stack)
+
+Daphne uses a **tiered memory** model to balance cost and recall:
+
+| Tier | What | Cost | When used |
+|------|------|------|-----------|
+| **1. Working memory** | SQLite key-value, injected into the prompt each turn | Free | Always visible; agent updates with `update_context` |
+| **2. Local recall** | FAISS + SQLite FTS5, hybrid search with RRF merge | Cheap (embeddings only) | `local_recall` — recent conversations + evicted working memory |
+| **3. Deep archive** | Graphiti knowledge graph (MCP) | Expensive | `deep_recall` / `archive_memory` — only when local recall is insufficient |
+
+**Eviction:** When working memory key count exceeds `WORKING_MEMORY_EVICTION_THRESHOLD` (default 20), the oldest keys are moved to the local store and removed from working memory. This keeps the prompt lean while preserving context for `local_recall`. Monitor behavior; you can tune the threshold or evict count in code if needed.
+
+**Hybrid merge:** Local recall combines SQLite FTS5 (keyword) and FAISS (vector) results using **Reciprocal Rank Fusion (RRF)**. Alternatives for future tuning: score weighting (e.g. 0.7 vector + 0.3 BM25), or vector-only with FTS as fallback. See `daphne/local_store.py` and agent instructions for the current strategy.
+
 ## Configuration
 
 Create a `.env` file in the project root:

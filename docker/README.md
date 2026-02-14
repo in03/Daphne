@@ -77,7 +77,7 @@ curl http://localhost:8080/health
 
 ## How It Works
 
-Daphne SMS runs the Marvin agent (Gemini LLM) and connects to Graphiti MCP for knowledge graph memory. Users can chat via the web frontend or SMS (with Telnyx). Reminders are stored in SQLite and dispatched at the scheduled time.
+Daphne SMS runs the Marvin agent (Gemini LLM) and connects to Graphiti MCP for knowledge graph memory. Users can chat via the web frontend or SMS (with Telnyx). Reminders and working memory are stored in SQLite (`reminders.db`, `memory.db`) in the `daphne_data` volume; both persist across container restarts.
 
 ## Environment Variables
 
@@ -100,6 +100,7 @@ Daphne SMS runs the Marvin agent (Gemini LLM) and connects to Graphiti MCP for k
 | `TELNYX_PHONE_NUMBER` | For SMS | Telnyx number (E.164) |
 | `CHAT_AUTH_SECRET` | Prod | Secret for signing auth tokens |
 | `CHAT_ALLOWED_PHONES` | Prod | Comma-separated whitelist (E.164) |
+| `DATA_DIR` | No | Where to store SQLite DBs (default: /data in Docker via volume) |
 
 ## Troubleshooting
 
@@ -121,17 +122,32 @@ Graphiti MCP requires it. Set in `.env` or Dockge environment variables.
 
 ## Data Management
 
+### Volumes
+
+| Volume | Contents |
+|--------|----------|
+| `falkordb_data` | FalkorDB graph (Graphiti archival memory) |
+| `daphne_data` | reminders.db, memory.db (SQLite) |
+
 ### Backup FalkorDB
 
 ```bash
-# Find volume name: docker volume ls | grep falkordb
 docker run --rm \
   -v daphne_falkordb_data:/data \
   -v $(pwd):/backup \
   alpine tar czf /backup/falkordb-backup.tar.gz -C /data .
 ```
 
-### Restore
+### Backup Daphne data (reminders + working memory)
+
+```bash
+docker run --rm \
+  -v daphne_daphne_data:/data \
+  -v $(pwd):/backup \
+  alpine tar czf /backup/daphne-data-backup.tar.gz -C /data .
+```
+
+### Restore FalkorDB
 
 ```bash
 docker run --rm \
@@ -144,6 +160,6 @@ docker run --rm \
 
 ```bash
 docker compose -f docker/docker-compose.yml down
-docker volume rm daphne_falkordb_data
+docker volume rm daphne_falkordb_data daphne_daphne_data
 docker compose -f docker/docker-compose.yml up -d
 ```

@@ -40,6 +40,15 @@ class Settings(BaseSettings):
     google_api_key: str = Field(default="", description="Google AI API key for Gemini")
     llm_model: str = Field(default="google-gla:gemini-2.5-flash", description="Marvin LLM string, model to use")
 
+    # OpenAI (for Tier 2 local recall embeddings)
+    openai_api_key: str = Field(default="", description="OpenAI API key for embeddings (env: OPENAI_API_KEY)")
+
+    # Working memory eviction (Tier 2): evict oldest keys when count exceeds this
+    working_memory_eviction_threshold: int = Field(
+        default=20,
+        description="Evict working memory keys to local store when count exceeds this (env: WORKING_MEMORY_EVICTION_THRESHOLD)",
+    )
+
     # Graphiti MCP Server
     graphiti_mcp_url: str = Field(default="http://localhost:8000/mcp", description="Graphiti MCP server endpoint")
 
@@ -54,8 +63,8 @@ class Settings(BaseSettings):
     sms_webhook_host: str = Field(default="0.0.0.0", description="SMS webhook server host")
     sms_webhook_port: int = Field(default=8080, description="SMS webhook server port")
 
-    # Data directory for SQLite (reminders, onboarding). Default: project root.
-    data_dir: str | None = Field(default=None, description="Directory for reminders.db (env: DATA_DIR)")
+    # Data directory for SQLite (reminders.db, memory.db). Default: project root.
+    data_dir: str | None = Field(default=None, description="Directory for SQLite DBs (env: DATA_DIR)")
 
     # Chat frontend auth (token signing secret - set for production)
     chat_auth_secret: str = Field(
@@ -99,3 +108,5 @@ settings = Settings()
 # Ensure API keys are in os.environ for libraries that read them directly
 if settings.google_api_key:
     os.environ.setdefault("GOOGLE_API_KEY", settings.google_api_key)
+if settings.openai_api_key:
+    os.environ.setdefault("OPENAI_API_KEY", settings.openai_api_key)

@@ -1,217 +1,76 @@
 # Deployment Guide
 
-Deploy Daphne to a Linux server (or Proxmox LXC) with a single systemd service.
+Deploy Daphne using Docker. See [`../docker/README.md`](../docker/README.md) for the full Docker stack documentation.
 
 ## Architecture
 
-One service (`daphne-sms`) runs everything:
-- **Web chat** frontend (brutalist, mobile PWA)
-- **Telnyx SMS** webhooks
-- **Reminder scheduler** (SQLite-backed, dispatches via Marvin + Telnyx)
-
-External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on same host).
-
 ```
-┌──────────────────────────────────────────┐
-│  daphne.service (port 8080)              │
-│                                          │
-│  ├── GET /          → chat frontend      │
-│  ├── POST /auth     → phone auth         │
-│  ├── POST /chat     → agent conversation │
-│  ├── POST /webhooks/telnyx               │
-│  └── reminder scheduler (background)     │
-│                                          │
-│  SQLite: reminders.db                    │
-└──────────────┬───────────────────────────┘
-               │
-               ▼
-┌──────────────────────────────────────────┐
-│  Graphiti MCP Server (port 8082)         │
-│  (Docker or standalone)                  │
-└──────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        Docker Containers                                  │
+│  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────────────┐  │
+│  │   FalkorDB   │  │ Graphiti MCP  │  │        Daphne SMS             │  │
+│  │  (Graph DB)  │  │ (Archival     │  │  Web chat + Telnyx + reminders │  │
+│  │  6379, 3000  │  │  Memory)     │  │        Port 8080              │  │
+│  └──────────────┘  └──────────────┘  └──────────────────────────────┘  │
+│         │                    │                         │                 │
+│         └────────────────────┘                         │                 │
+│              (FalkorDB storage)                        │                 │
+│                                                        │                 │
+│                        MCP protocol ←──────────────────┘                 │
+│                    (Marvin agent uses Graphiti)                           │
+│                                                        │                 │
+│  Daphne SMS data volume (persistent):                                     │
+│    - reminders.db (SQLite)                                                │
+│    - memory.db (SQLite, working memory)                                   │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
 ## Quick Start
 
 ```bash
-# Clone the repo
+# Clone
 git clone https://github.com/your-username/daphne.git
 cd daphne
 
-# Run installer (as root)
-sudo ./scripts/install-service.sh
+# Create .env with OPENAI_API_KEY and GOOGLE_API_KEY (see docker/README.md for full list)
+# Edit .env
 
-# Edit configuration
-sudo nano /opt/daphne/.env
-
-# Start service
-sudo systemctl start daphne
-
-# Enable on boot
-sudo systemctl enable daphne
+# Deploy
+docker compose -f docker/docker-compose.yml up -d
 ```
 
-## Prerequisites
+## Data Persistence
 
-### Graphiti MCP Server
+The `daphne_data` volume persists:
+- **reminders.db** — Pending reminders and onboarding state
+- **memory.db** — Working memory (per-user context)
 
-Daphne uses Graphiti for knowledge graph memory. See the `docker/` folder for a ready-made Docker Compose setup, or run it separately.
+Both are stored in `/data` inside the container. The volume survives container restarts.
 
-The key config variable:
-```
-GRAPHITI_MCP_URL=http://localhost:8082/mcp
-```
-
-### Google AI API Key
-
-Required for Marvin/Gemini:
-```
-GOOGLE_API_KEY=your_key_here
-```
-
-### Telnyx (optional, for SMS)
-
-1. Create account at https://telnyx.com
-2. Buy a messaging-enabled phone number
-3. Create a messaging profile, set webhook URL: `https://your-domain.com/webhooks/telnyx`
-4. Create an API key
-
-## Manual Installation
-
-### 1. Copy Files
+### Backup Daphne data (reminders + working memory)
 
 ```bash
-sudo mkdir -p /opt/daphne
-sudo cp -r daphne pyproject.toml uv.lock README.md /opt/daphne/
+docker run --rm \
+  -v daphne_daphne_data:/data \
+  -v $(pwd):/backup \
+  alpine tar czf /backup/daphne-data-backup.tar.gz -C /data .
 ```
 
-### 2. Install Dependencies
+### Restore
 
 ```bash
-cd /opt/daphne
-
-# Install uv if needed
-curl -LsSf https://astral.sh/uv/install.sh | sh
-
-# Sync (includes Telnyx/FastAPI extras)
-uv sync --extra sms
+docker run --rm \
+  -v daphne_daphne_data:/data \
+  -v $(pwd):/backup \
+  alpine tar xzf /backup/daphne-data-backup.tar.gz -C /data
 ```
 
-### 3. Configure
+## Existing Instances (Upgrade Path)
 
-```bash
-sudo nano /opt/daphne/.env
-```
+If you were previously running Daphne without the `daphne_data` volume:
 
-Required:
-```bash
-GOOGLE_API_KEY=your_google_api_key
-GRAPHITI_MCP_URL=http://localhost:8082/mcp
+1. **First run with new compose**: A fresh `memory.db` is created. `reminders.db` was ephemeral before, so it starts empty.
+2. **Reminders**: Any previous reminders were lost on container restart; no migration needed.
+3. **Graphiti/FalkorDB**: Unchanged. Your archived memories remain in the graph.
 
-# Server
-SMS_WEBHOOK_HOST=0.0.0.0
-SMS_WEBHOOK_PORT=8080
-```
-
-Optional:
-```bash
-# Telnyx SMS
-TELNYX_API_KEY=KEYxxxxxxxxxxxxxx
-TELNYX_PHONE_NUMBER=+1234567890
-
-# Chat frontend auth
-CHAT_AUTH_SECRET=a-long-random-string
-CHAT_ALLOWED_PHONES=+61412345678,+61498765432
-```
-
-### 4. Install Systemd Service
-
-```bash
-sudo cp scripts/daphne.service /etc/systemd/system/
-sudo systemctl daemon-reload
-```
-
-## Service Management
-
-```bash
-# Start / stop / restart
-sudo systemctl start daphne
-sudo systemctl stop daphne
-sudo systemctl restart daphne
-
-# Enable on boot
-sudo systemctl enable daphne
-
-# Status
-sudo systemctl status daphne
-
-# Logs (follow)
-sudo journalctl -u daphne -f
-
-# Last 100 lines
-sudo journalctl -u daphne -n 100
-```
-
-Or use the helper script:
-```bash
-sudo ./scripts/deploy.sh status
-sudo ./scripts/deploy.sh logs
-sudo ./scripts/deploy.sh restart
-```
-
-## Updating
-
-```bash
-sudo ./scripts/update.sh
-```
-
-This pulls latest code, copies files (preserving `.env`), syncs deps, and restarts.
-
-## Network
-
-| Service | Default Port | Purpose |
-|---------|-------------|---------|
-| daphne  | 8080        | Chat frontend + Telnyx webhooks + API |
-
-### Reverse Proxy (Nginx)
-
-```nginx
-server {
-    listen 80;
-    server_name daphne.yourdomain.com;
-
-    location / {
-        proxy_pass http://localhost:8080;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-}
-```
-
-Add SSL:
-```bash
-sudo certbot --nginx -d daphne.yourdomain.com
-```
-
-## Proxmox LXC Notes
-
-1. Use Ubuntu 22.04+ or Debian 12 template
-2. 1GB RAM is sufficient (no Neo4j — Graphiti runs separately)
-3. If Graphiti MCP runs on the same Proxmox host, use the host IP in `GRAPHITI_MCP_URL`
-4. For ngrok/Cloudflare Tunnel access during dev:
-   ```bash
-   # From your dev machine
-   ngrok http --url=your-subdomain.ngrok-free.dev 8080
-   ```
-
-## Uninstalling
-
-```bash
-sudo ./scripts/uninstall-service.sh
-```
-
-Stops the service, removes the systemd unit. Optionally removes `/opt/daphne`.
-Graphiti MCP and its data are not touched.
+For new deployments, the volume is created automatically; both DBs persist from the start.
