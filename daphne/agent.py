@@ -1,4 +1,4 @@
-"""Daphne agent powered by Marvin AI with tiered memory."""
+"""Daphne agent powered by Marvin AI with Graphiti memory."""
 
 import json
 from datetime import UTC, datetime
@@ -7,11 +7,9 @@ import marvin
 
 from .config import settings  # noqa: F401 - ensures config loads early
 from .graphiti_client import add_memory, search_memory
-from .local_store import get_chunks_by_ids, search_hybrid
 from .phone import normalize_phone
 from .reminders import cancel_reminder as _cancel_reminder
 from .reminders import create_reminder, get_pending_reminders
-from .working_memory import delete_working_memory, set_working_memory
 
 # Agent instructions
 AGENT_INSTRUCTIONS = """You are Daphne, a personal knowledge assistant. You help users remember things, manage lists, recall information, and set reminders.
@@ -24,44 +22,17 @@ Friendly and conversational, but concise and to the point.
 - Responses should not be longer than 150 characters when possible.
 - Condense, paraphrase and summarize notes to fit the 150 character limit unless requested verbatim.
 
-## Memory Tiers
-
-You have four levels of memory, from cheapest to most expensive:
-
-1. **Working Memory** (visible in your instructions as "Working Memory" section):
-   - READ it first — most questions can be answered from here + conversation history.
-   - UPDATE it with `update_context` when you learn persistent facts about the user.
-   - Keep it lean: user identity, preferences, active list names, current topics.
-   - This is FREE and instant.
-   - Use clear, descriptive keys (e.g. "name", "timezone", "watchlist_items", "preferences").
-
-2. **Conversation History**: Recent messages are already in your context.
-   - For "what did I just say" or continuing a topic, just look at recent messages.
-
-3. **Local Recall** (recent conversations + evicted working memory) — CHEAP:
-   - Use `local_recall` to search local memory. Use it BEFORE deep_recall.
-   - You may pass 1-3 parallel queries for different aspects of a question (e.g. ["Sarah Japan trip", "gift ideas"]).
-   - Searches past conversation turns and evicted working memory.
-
-4. **Deep Archive** (Graphiti knowledge graph) — EXPENSIVE, use sparingly:
-   - Use `deep_recall` ONLY when working memory + conversation + local_recall can't answer.
-   - Use `archive_memory` ONLY for information worth long-term structured storage
-     (relationships between people, complex facts, historical records).
-   - Call `deep_recall` ONCE per topic. Do NOT call these on routine interactions.
-
 ## Your Capabilities
 
 1. **Lists**: Watch lists, shopping lists, to-do lists, gift lists, etc.
    - Create lists on the fly ("add X to my watch list" - create if doesn't exist)
    - Track item status (pending, done, bought, watched, etc.)
    - Be flexible with naming (watchlist, watch list, movie list = same thing)
-   - Store list contents in working memory via `update_context` for quick access.
 
 2. **Facts & Knowledge**: Settings, preferences, instructions, etc.
    - Store facts with temporal context (when noted)
    - Update facts when they change (old facts become history)
    - Remember the source/context of information
-   - Store active/current facts in working memory. Archive historical facts.
 
 3. **People & Relationships**: Who knows who, preferences, etc.
    - Gift ideas for people
@@ -86,11 +57,8 @@ You have four levels of memory, from cheapest to most expensive:
 
 ## Tool Usage
 
-- Order: check working memory and conversation first, then `local_recall` (1-3 queries if helpful), then `deep_recall` only if local_recall finds nothing.
-- Use `local_recall` before `deep_recall`. You may pass multiple queries in one call for different angles.
-- Call `deep_recall` ONCE per topic if needed. Do NOT call it again with a rephrased query — work with what you get.
-- If deep_recall returns nothing, tell the user honestly. Do not retry.
-- When the user tells you something new about themselves (name, preference, etc.), use `update_context` to save it to working memory immediately.
+- Call `recall` ONCE per topic. It searches both facts and entities. Do NOT call it again with a rephrased query — the results will be the same. Work with what you get.
+- If recall returns nothing, tell the user honestly. Do not retry.
 
 ## Saving Memories
 
@@ -98,7 +66,7 @@ You have four levels of memory, from cheapest to most expensive:
   "yesterday" → "2026-02-11", "last Friday" → "2026-02-07", "two weeks ago" → "2026-01-28", etc.
   Use the current time provided in your instructions to calculate this.
 - Store dates as ISO format (YYYY-MM-DD) or full ISO 8601 for datetimes.
-- The content passed to archive_memory should contain resolved dates, never relative ones like "yesterday", "today", "last week", etc.
+- The content passed to save_memory should contain resolved dates, never relative ones like "yesterday", "today", "last week", etc.
 
 Important: When handling memories, ignore details that are not relevant to the request.
 
@@ -119,118 +87,13 @@ Consider similar formatting for any requested "lists".
 
 
 # ============================================================================
-# Working memory tools
+# Memory tools
 # ============================================================================
 
 
-async def update_context(key: str, value: str, user_id: str = "cli") -> str:
+async def save_memory(content: str, summary: str) -> str:
     """
-    Update working memory with a key-value pair. FREE and instant.
-    Use this to store persistent facts about the user: name, preferences,
-    active list contents, current topics, etc.
-
-    To remove a key, pass an empty string as value.
-
-    Use clear, descriptive keys like:
-    - "name", "timezone", "preferences"
-    - "watchlist_items", "shopping_list_items"
-    - "current_topic", "notes"
-
-    Args:
-        key: A descriptive label for this piece of context
-        value: The content to store (empty string to delete)
-        user_id: The user's phone number (from your instructions)
-
-    Returns:
-        Confirmation message
-    """
-    if not value.strip():
-        deleted = await delete_working_memory(user_id, key)
-        if deleted:
-            return f"Removed '{key}' from working memory."
-        return f"Key '{key}' was not in working memory."
-
-    await set_working_memory(user_id, key, value)
-    return f"Working memory updated: {key}"
-
-
-# ============================================================================
-# Local recall (Tier 2 — cheap, use before deep_recall)
-# ============================================================================
-
-RRF_K = 60
-
-
-def _rrf_merge_multi(ranked_by_id: dict[int, list[float]]) -> list[int]:
-    """Merge ranked lists by chunk id using RRF. Returns ordered chunk ids."""
-    scores: dict[int, float] = {}
-    for chunk_id, ranks in ranked_by_id.items():
-        scores[chunk_id] = sum(1.0 / (RRF_K + r) for r in ranks)
-    return [c for c, _ in sorted(scores.items(), key=lambda x: -x[1])]
-
-
-async def local_recall(queries: list[str], user_id: str = "cli") -> str:
-    """
-    Search local memory (recent conversations, evicted working memory). CHEAP.
-    Use this BEFORE deep_recall. You may pass multiple queries in parallel for
-    different aspects of a question.
-
-    Args:
-        queries: 1-5 search queries (natural language). Run in parallel.
-        user_id: The user's phone number (from your instructions), or "cli".
-
-    Returns:
-        Relevant chunks from local store, or indication if nothing found
-    """
-    if not queries or len(queries) > 5:
-        return "Provide 1-5 queries. Example: [\"watchlist\", \"Sarah gift\"]"
-    import asyncio
-
-    max_per_query = 10
-    results_per_query = await asyncio.gather(
-        *[search_hybrid(user_id, q.strip(), max_results=max_per_query) for q in queries if q.strip()],
-        return_exceptions=True,
-    )
-
-    ranked_by_id: dict[int, list[float]] = {}
-    for query_rank, result in enumerate(results_per_query):
-        if isinstance(result, Exception):
-            continue
-        for rank, chunk in enumerate(result):
-            cid = chunk.get("id")
-            if cid is not None:
-                ranked_by_id.setdefault(cid, []).append(float(rank))
-
-    merged_ids = _rrf_merge_multi(ranked_by_id)[:15]
-    if not merged_ids:
-        return "No local memories found matching those queries."
-
-    chunks = await get_chunks_by_ids(merged_ids)
-    by_id = {c["id"]: c for c in chunks}
-    parts = []
-    for cid in merged_ids:
-        if cid in by_id:
-            row = by_id[cid]
-            parts.append(f"[{row.get('source', '')}] {row.get('content', '')} ({row.get('created_at', '')})")
-    return "\n\n".join(parts)
-
-
-# ============================================================================
-# Archive memory tools (Graphiti — expensive, use sparingly)
-# ============================================================================
-
-
-async def archive_memory(content: str, summary: str) -> str:
-    """
-    Save information to the deep archive (Graphiti knowledge graph).
-
-    EXPENSIVE — triggers entity extraction, embedding, and graph operations.
-    Only use for information worth long-term structured storage:
-    - Relationships between people
-    - Complex facts that benefit from graph structure
-    - Historical records worth preserving permanently
-
-    For active/current user context, prefer `update_context` instead.
+    Save information to Daphne's memory.
 
     IMPORTANT: Resolve ALL relative dates/times to absolute dates before saving.
     "yesterday" → "2026-02-11", "last week" → the actual date, etc.
@@ -248,16 +111,13 @@ async def archive_memory(content: str, summary: str) -> str:
         content=content,
         name=summary,
     )
-    return f"Archived. Server response: {json.dumps(result, default=str)}"
+    return f"Saved. Server response: {json.dumps(result, default=str)}"
 
 
-async def deep_recall(query: str) -> str:
+async def recall(query: str) -> str:
     """
-    Search the deep archive (Graphiti knowledge graph) for information.
+    Search Daphne's memory for relevant information.
     Searches both facts/relationships AND entities/nodes.
-
-    EXPENSIVE — only use when working memory + conversation history
-    can't answer the question. Check your working memory section first.
 
     IMPORTANT: Call this tool ONCE per topic. Do NOT retry with rephrased
     queries — the results won't improve. Work with what you get.
@@ -399,10 +259,8 @@ def create_agent() -> marvin.Agent:
         name="Daphne",
         instructions=AGENT_INSTRUCTIONS,
         tools=[
-            update_context,
-            local_recall,
-            archive_memory,
-            deep_recall,
+            save_memory,
+            recall,
             set_reminder,
             list_reminders,
             cancel_a_reminder,

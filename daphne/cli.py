@@ -2,7 +2,6 @@
 
 import asyncio
 import sys
-from datetime import UTC, datetime, timedelta, timezone
 
 import marvin
 from rich.console import Console
@@ -11,8 +10,6 @@ from rich.prompt import Prompt
 
 from .agent import get_agent
 from .config import settings
-from .conversation_handler import ConversationLogHandler
-from .working_memory import format_working_memory, get_working_memory
 
 console = Console()
 
@@ -28,24 +25,6 @@ def print_welcome():
         )
     )
     console.print()
-
-
-async def _build_cli_instructions() -> str:
-    """Build per-turn instructions with working memory for CLI user."""
-    now_utc = datetime.now(UTC)
-    now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
-
-    memory = await get_working_memory("cli")
-    memory_block = format_working_memory(memory)
-
-    return (
-        f"## Working Memory\n{memory_block}\n\n"
-        f"The user is using the CLI terminal. "
-        f"Use 'cli' as the user_id parameter for update_context "
-        f"and the phone_number parameter for reminders.\n"
-        f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
-        f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
-    )
 
 
 async def run_chat():
@@ -66,13 +45,10 @@ async def run_chat():
             if not user_input.strip():
                 continue
 
-            instructions = await _build_cli_instructions()
             response = await marvin.say_async(
                 user_input,
                 agent=agent,
                 thread=thread,
-                instructions=instructions,
-                handlers=[ConversationLogHandler("cli")],
             )
 
             if response:

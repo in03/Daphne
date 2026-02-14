@@ -27,9 +27,6 @@ dependencies = [
     "aiosqlite>=0.20.0",
     # Timezone data for Windows
     "tzdata>=2024.1",
-    # Tier 2 local recall (FAISS + embeddings)
-    "faiss-cpu>=1.7.0",
-    "openai>=1.0.0",
 ]
 
 [project.optional-dependencies]
