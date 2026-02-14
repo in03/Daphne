@@ -491,8 +491,8 @@ class _ToolEventHandler(AsyncHandler):
 async def chat_stream(req: ChatRequest, request: Request):
     """
     Streaming chat endpoint. Returns newline-delimited JSON:
-      {"type":"tool_call","tool":"recall","args":{...}}
-      {"type":"tool_result","tool":"recall"}
+      {"type":"tool_call","tool":"deep_recall","args":{...}}
+      {"type":"tool_result","tool":"deep_recall"}
       {"type":"response","text":"Here's what I found..."}
     """
     auth = request.headers.get("Authorization", "")
