@@ -33,8 +33,10 @@ from pydantic import BaseModel
 
 from .agent import get_agent
 from .config import settings
+from .conversation_handler import ConversationLogHandler
 from .phone import normalize_phone
 from .reminders import ReminderScheduler, is_onboarding_complete, mark_onboarding_complete
+from .working_memory import format_working_memory, get_working_memory
 
 logger = logging.getLogger(__name__)
 
@@ -226,6 +228,24 @@ class SMSHandler:
         except Exception as e:
             logger.error(f"Failed to send SMS to {to}: {e}")
 
+    async def _build_instructions(self, phone_number: str) -> str:
+        """Build per-turn instructions with working memory injected."""
+        now_utc = datetime.now(UTC)
+        now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
+
+        # Load working memory for this user
+        memory = await get_working_memory(phone_number)
+        memory_block = format_working_memory(memory)
+
+        return (
+            f"## Working Memory\n{memory_block}\n\n"
+            f"The user's phone number is {phone_number}. "
+            f"Use this as user_id for update_context, phone_number for reminders, "
+            f"and group_id for deep_recall and archive_memory.\n"
+            f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
+            f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
+        )
+
     async def get_response(self, phone_number: str, message_text: str) -> str:
         """
         Process a message through the Marvin agent and return the response.
@@ -238,19 +258,14 @@ class SMSHandler:
         thread = self.get_thread(phone_number)
 
         try:
-            now_utc = datetime.now(UTC)
-            now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
+            instructions = await self._build_instructions(phone_number)
             response = await asyncio.wait_for(
                 marvin.say_async(
                     message_text,
                     agent=agent,
                     thread=thread,
-                    instructions=(
-                        f"The user's phone number is {phone_number}. "
-                        f"Use this as the phone_number parameter for reminders.\n"
-                        f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
-                        f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
-                    ),
+                    instructions=instructions,
+                    handlers=[ConversationLogHandler(phone_number)],
                 ),
                 timeout=120,
             )
@@ -502,14 +517,8 @@ async def chat_stream(req: ChatRequest, request: Request):
         agent = get_agent()
         thread = _handler.get_thread(phone)
 
-        now_utc = datetime.now(UTC)
-        now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
-        instructions = (
-            f"The user's phone number is {phone}. "
-            f"Use this as the phone_number parameter for reminders.\n"
-            f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
-            f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
-        )
+        instructions = await _handler._build_instructions(phone)
+        log_handler = ConversationLogHandler(phone)
 
         # Run agent in background task so we can stream events as they arrive
         response_text = ""
@@ -524,7 +533,7 @@ async def chat_stream(req: ChatRequest, request: Request):
                         agent=agent,
                         thread=thread,
                         instructions=instructions,
-                        handlers=[handler],
+                        handlers=[handler, log_handler],
                     ),
                     timeout=120,
                 )
