@@ -4,7 +4,12 @@
 FROM alpine/git AS extractor
 COPY .git /repo/.git
 WORKDIR /repo
-RUN git rev-parse --short HEAD > commit_sha
+RUN git rev-parse --short HEAD > commit_sha 2> git_err.txt || true; \
+    if [ ! -s commit_sha ]; then \
+      echo "ERROR: Git commit extraction failed (.git missing or invalid)" >&2; \
+      [ -s git_err.txt ] && echo "git stderr:" >&2 && cat git_err.txt >&2; \
+      exit 1; \
+    fi
 
 # Stage 2: Production Python image (no git, no .git)
 FROM python:3.11-slim
