@@ -14,11 +14,9 @@ RUN uv pip install --system ".[sms]"
 # 2. Copy source code (invalidates only if files change)
 COPY daphne/ ./daphne/
 
-# 3. THE CACHE BUSTER
-# This MUST stay at the bottom. When Dokploy passes a new SHA, 
-# only the layers below this line will re-run.
+# THE FORCE MOVE
 ARG GIT_COMMIT=unknown
+RUN echo "DEBUG: The commit is ${GIT_COMMIT}"
 ENV GIT_COMMIT=${GIT_COMMIT}
 
-# Default: daphne-sms for deployment
 CMD ["daphne-sms"]
