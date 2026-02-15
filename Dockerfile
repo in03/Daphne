@@ -3,6 +3,10 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+# Build-time commit for version display in webapp (e.g. docker build --build-arg GIT_COMMIT=$(git rev-parse --short HEAD) ...)
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
+
 # Install uv for fast dependency management
 RUN pip install uv
 

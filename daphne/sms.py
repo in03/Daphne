@@ -40,6 +40,31 @@ from .working_memory import format_working_memory, get_working_memory
 
 logger = logging.getLogger(__name__)
 
+
+def _get_git_commit() -> str:
+    """Return short git commit hash, or 'unknown' if not available."""
+    import os
+    import subprocess
+    commit = os.environ.get("GIT_COMMIT", "").strip()
+    if commit:
+        return commit[:12] if len(commit) > 12 else commit
+    try:
+        out = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            cwd=Path(__file__).resolve().parent.parent,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+GIT_COMMIT_SHA = _get_git_commit()
+
 # Token validity: 30 days
 TOKEN_EXPIRY_SECONDS = 30 * 24 * 3600
 
@@ -656,7 +681,7 @@ async def handle_telnyx_webhook(request: Request):
 
 @app.get("/health")
 async def health_check():
-    return {"status": "healthy", "service": "daphne-sms"}
+    return {"status": "healthy", "service": "daphne-sms", "commit": GIT_COMMIT_SHA}
 
 
 # ============================================================================

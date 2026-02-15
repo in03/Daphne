@@ -60,6 +60,15 @@
     #login .error { color: #c44; margin-bottom: 1rem; font-size: 0.9rem; }
     #login .dim { color: #666; font-size: 0.9rem; }
     #login #change-number { display: block; margin-top: 0.75rem; }
+    #version {
+      position: fixed;
+      bottom: 0.25rem;
+      right: 0.5rem;
+      font-size: 0.7rem;
+      color: #444;
+      font-family: inherit;
+      pointer-events: none;
+    }
 
     #chat { display: none; flex: 1; flex-direction: column; }
     #chat.visible { display: flex; }
@@ -169,6 +178,7 @@
       </div>
     </div>
   </main>
+  <div id="version" aria-hidden="true"></div>
   <script>
     const LS_KEY = 'daphne_auth';
     function getAuth() {
@@ -420,6 +430,11 @@
 
     if (getAuth()) showChat();
     else showLogin();
+
+    fetch('/health').then(r => r.json()).then(d => {
+      const el = document.getElementById('version');
+      if (el && d.commit && d.commit !== 'unknown') el.textContent = d.commit;
+    }).catch(() => {});
 
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('/sw.js').catch(() => {});
