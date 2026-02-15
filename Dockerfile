@@ -4,7 +4,7 @@
 FROM alpine/git AS extractor
 COPY .git /repo/.git
 WORKDIR /repo
-RUN git rev-parse --short HEAD > /commit_sha
+RUN git rev-parse --short HEAD > commit_sha
 
 # Stage 2: Production Python image (no git, no .git)
 FROM python:3.11-slim
