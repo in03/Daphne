@@ -1,11 +1,19 @@
-# Dockerfile for Daphne
+# Dockerfile for Daphne (multi-stage: extract commit SHA without git in final image)
+# -------------------------------------------------------------------------------
+# Stage 1: Extract Git short SHA from .git (Dokploy sends full repo including .git)
+FROM alpine/git AS extractor
+COPY .git /repo/.git
+WORKDIR /repo
+RUN git rev-parse --short HEAD > /commit_sha
+
+# Stage 2: Production Python image (no git, no .git)
 FROM python:3.11-slim
 
 WORKDIR /app
 
-# Build-time commit for version display (e.g. --build-arg GIT_COMMIT=$(git rev-parse --short HEAD))
-ARG GIT_COMMIT=unknown
-ENV GIT_COMMIT=${GIT_COMMIT}
+# Commit SHA from extractor stage (slim final image)
+COPY --from=extractor /repo/commit_sha /app/commit_sha
+ENV GIT_COMMIT_FILE=/app/commit_sha
 
 RUN pip install uv
 

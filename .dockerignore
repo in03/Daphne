@@ -5,8 +5,7 @@ __pycache__
 .pytest_cache
 .ruff_cache
 
-# Git and IDE
-.git
+# Git and IDE (.git is intentionally NOT ignored so the extractor stage can read it for commit SHA)
 .gitignore
 .cursor
 

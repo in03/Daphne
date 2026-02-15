@@ -42,24 +42,23 @@ logger = logging.getLogger(__name__)
 
 
 def _get_git_commit() -> str:
-    """Return short git commit hash, or 'unknown' if not available."""
+    """Return short git commit hash. Priority: GIT_COMMIT_FILE, then GIT_COMMIT env, then 'unknown'."""
     import os
-    import subprocess
+    # Priority 1: File written at build time (e.g. /app/commit_sha from multi-stage Docker)
+    commit_file = os.environ.get("GIT_COMMIT_FILE", "").strip()
+    if commit_file and Path(commit_file).is_file():
+        try:
+            with open(commit_file, encoding="utf-8") as f:
+                commit = f.read().strip()
+            if commit:
+                return commit[:12] if len(commit) > 12 else commit
+        except Exception:
+            pass
+    # Priority 2: Environment variable (e.g. --build-arg GIT_COMMIT=abc1234)
     commit = os.environ.get("GIT_COMMIT", "").strip()
     if commit:
         return commit[:12] if len(commit) > 12 else commit
-    try:
-        out = subprocess.run(
-            ["git", "rev-parse", "--short", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=2,
-            cwd=Path(__file__).resolve().parent.parent,
-        )
-        if out.returncode == 0 and out.stdout.strip():
-            return out.stdout.strip()
-    except Exception:
-        pass
+    # Priority 3: Default
     return "unknown"
 
 
