@@ -33,10 +33,8 @@ from pydantic import BaseModel
 
 from .agent import get_agent, set_session_user_id
 from .config import settings
-from .conversation_handler import ConversationLogHandler
 from .phone import normalize_phone
 from .reminders import ReminderScheduler, is_onboarding_complete, mark_onboarding_complete
-from .working_memory import format_working_memory, get_working_memory
 
 logger = logging.getLogger(__name__)
 
@@ -253,19 +251,12 @@ class SMSHandler:
             logger.error(f"Failed to send SMS to {to}: {e}")
 
     async def _build_instructions(self, phone_number: str) -> str:
-        """Build per-turn instructions with working memory injected."""
+        """Build per-turn instructions (time + user id). Conversation history is in Marvin's thread."""
         now_utc = datetime.now(UTC)
         now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
-
-        # Load working memory for this user
-        memory = await get_working_memory(phone_number)
-        memory_block = format_working_memory(memory)
-
         return (
-            f"## Working Memory\n{memory_block}\n\n"
             f"The user's phone number is {phone_number}. "
-            f"Use this exact value as: user_id for update_context and local_recall, "
-            f"phone_number for reminders, and group_id for deep_recall and archive_memory.\n"
+            f"Use this for phone_number in reminders and group_id for deep_recall and archive_memory.\n"
             f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
             f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
         )
@@ -290,11 +281,9 @@ class SMSHandler:
                     agent=agent,
                     thread=thread,
                     instructions=instructions,
-                    handlers=[ConversationLogHandler(phone_number)],
                 ),
                 timeout=120,
             )
-
             return str(response) if response else "Hmm, I'm not sure what to say."
 
         except TimeoutError:
@@ -347,6 +336,14 @@ app = FastAPI(
 async def startup_event():
     """Start message queue workers and reminder scheduler on app startup."""
     global _handler, _scheduler
+
+    # Ensure Marvin's thread persistence DB exists (SQLite by default)
+    try:
+        from marvin.database import ensure_db_tables_exist
+        ensure_db_tables_exist()
+        logger.info("Marvin thread database ready")
+    except Exception as e:
+        logger.warning("Marvin DB init: %s (threads may not persist)", e)
 
     telnyx_client = settings.get_telnyx_client()
 
@@ -543,7 +540,6 @@ async def chat_stream(req: ChatRequest, request: Request):
         thread = _handler.get_thread(phone)
 
         instructions = await _handler._build_instructions(phone)
-        log_handler = ConversationLogHandler(phone)
 
         # Run agent in background task so we can stream events as they arrive
         response_text = ""
@@ -559,7 +555,7 @@ async def chat_stream(req: ChatRequest, request: Request):
                         agent=agent,
                         thread=thread,
                         instructions=instructions,
-                        handlers=[handler, log_handler],
+                        handlers=[handler],
                     ),
                     timeout=120,
                 )

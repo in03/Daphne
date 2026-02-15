@@ -12,7 +12,6 @@ from rich.prompt import Prompt
 from .agent import get_agent
 from .config import settings
 from .phone import normalize_phone
-from .working_memory import format_working_memory, get_working_memory
 
 console = Console()
 
@@ -31,16 +30,12 @@ def print_welcome():
 
 
 async def _build_instructions_for_phone(phone: str) -> str:
-    """Build per-turn instructions with working memory and phone as user_id/group_id (no auth)."""
+    """Build per-turn instructions (time + user id). Conversation history is in Marvin's thread."""
     now_utc = datetime.now(UTC)
     now_aest = now_utc.astimezone(timezone(timedelta(hours=10)))
-    memory = await get_working_memory(phone)
-    memory_block = format_working_memory(memory)
     return (
-        f"## Working Memory\n{memory_block}\n\n"
         f"The user's phone number is {phone}. "
-        f"Use this exact value as: user_id for update_context and local_recall, "
-        f"phone_number for reminders, and group_id for deep_recall and archive_memory.\n"
+        f"Use for phone_number in reminders and group_id for deep_recall and archive_memory.\n"
         f"Current time: {now_aest.strftime('%Y-%m-%d %H:%M %Z')} "
         f"(UTC: {now_utc.strftime('%Y-%m-%dT%H:%M:%S+00:00')})"
     )
@@ -52,7 +47,7 @@ async def run_chat():
 
     print_welcome()
 
-    # Optional phone: scope working memory and Graphiti to this user (no verification)
+    # Optional phone: scope thread and Graphiti to this user (no verification)
     raw_phone = Prompt.ask(
         "[dim]Phone number (optional, for your personal memory; press Enter for shared CLI)[/dim]",
         default="",
@@ -61,7 +56,7 @@ async def run_chat():
     thread_id = f"cli-{phone}" if phone else "cli"
     thread = marvin.Thread(id=thread_id)
     if phone:
-        console.print(f"[dim]Using personal memory for {phone}[/dim]\n")
+        console.print(f"[dim]Using personal thread for {phone}[/dim]\n")
 
     while True:
         try:

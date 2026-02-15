@@ -30,14 +30,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Telnyx SMS support (includes local_store deps: numpy, faiss-cpu, openai)
+# Telnyx SMS support
 sms = [
     "telnyx>=2.0.0",
     "fastapi>=0.109.0",
     "uvicorn>=0.27.0",
-    "numpy>=1.24.0",
-    "faiss-cpu>=1.7.0",
-    "openai>=1.0.0",
 ]
 # Legacy ADK integration
 adk = [
