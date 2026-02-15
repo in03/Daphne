@@ -3,20 +3,16 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
-# 1. Install dependencies first (stays cached)
+# Build-time commit for version display (e.g. --build-arg GIT_COMMIT=$(git rev-parse --short HEAD))
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
+
 RUN pip install uv
+
+# Copy deps and source (install needs real daphne/ to build the package)
 COPY pyproject.toml uv.lock* README.md ./
-
-# Create dummy directory to allow editable/local install if needed
-RUN mkdir daphne && touch daphne/__init__.py
-RUN uv pip install --system ".[sms]"
-
-# 2. Copy source code (invalidates only if files change)
 COPY daphne/ ./daphne/
 
-# THE FORCE MOVE
-ARG GIT_COMMIT=unknown
-RUN echo "DEBUG: The commit is ${GIT_COMMIT}"
-ENV GIT_COMMIT=${GIT_COMMIT}
+RUN uv pip install --system ".[sms]"
 
 CMD ["daphne-sms"]
