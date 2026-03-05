@@ -1,0 +1,29 @@
+# Virtual env and caches
+.venv
+__pycache__
+*.pyc
+.pytest_cache
+.ruff_cache
+
+# Git and IDE (.git is intentionally NOT ignored so the extractor stage can read it for commit SHA)
+.gitignore
+.cursor
+
+# Legacy / unused
+src/
+
+# Docker
+Dockerfile
+.dockerignore
+docker/
+
+# Docs and dev
+docs/
+*.md
+!README.md
+tests/
+scripts/
+.env
+.env.*
+!.env.example
+!docker/env.example

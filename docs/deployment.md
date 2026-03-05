@@ -1,221 +1,184 @@
 # Deployment Guide
 
-This guide covers deploying Daphne to a Proxmox LXC container with systemd services for production-like reliability.
+Deploy Daphne to a Linux server (or Proxmox LXC) with a single systemd service.
 
-## Overview
+## Architecture
 
-- **LXC Container**: Lightweight, native to Proxmox
-- **Systemd Services**: Process management, auto-restart, logging
-- **Git-based Deployment**: Simple `git pull` to update
-- **Two Services**: MCP server + Webhook server
+One service (`daphne-sms`) runs everything:
+- **Web chat** frontend (brutalist, mobile PWA)
+- **Telnyx SMS** webhooks
+- **Reminder scheduler** (SQLite-backed, dispatches via Marvin + Telnyx)
 
-## Setup
+External dependency: **Graphiti MCP server** (runs separately, e.g. Docker on same host).
 
-### 1. Create LXC Container
+```
+┌──────────────────────────────────────────┐
+│  daphne.service (port 8080)              │
+│                                          │
+│  ├── GET /          → chat frontend      │
+│  ├── POST /auth     → phone auth         │
+│  ├── POST /chat     → agent conversation │
+│  ├── POST /webhooks/telnyx               │
+│  └── reminder scheduler (background)     │
+│                                          │
+│  SQLite: reminders.db                    │
+└──────────────┬───────────────────────────┘
+               │
+               ▼
+┌──────────────────────────────────────────┐
+│  Graphiti MCP Server (port 8082)         │
+│  (Docker or standalone)                  │
+└──────────────────────────────────────────┘
+```
 
-In Proxmox:
-1. Create new LXC container (Ubuntu 22.04 or Debian 12 recommended)
-2. Allocate resources (1GB RAM, 2 CPU cores minimum)
-3. Set network bridge
-4. Start container
-
-### 2. Initial Setup
+## Quick Start
 
 ```bash
-# SSH into container
-ssh root@<container-ip>
+# Clone the repo
+git clone https://github.com/your-username/daphne.git
+cd daphne
 
-# Update system
-apt update && apt upgrade -y
+# Run installer (as root)
+sudo ./scripts/install-service.sh
 
-# Install dependencies
-apt install -y python3 python3-pip python3-venv git
+# Edit configuration
+sudo nano /opt/daphne/.env
 
-# Install uv (recommended) or use pip
+# Start service
+sudo systemctl start daphne
+
+# Enable on boot
+sudo systemctl enable daphne
+```
+
+## Prerequisites
+
+### Graphiti MCP Server
+
+Daphne uses Graphiti for knowledge graph memory. See the `docker/` folder for a ready-made Docker Compose setup, or run it separately.
+
+The key config variable:
+```
+GRAPHITI_MCP_URL=http://localhost:8082/mcp
+```
+
+### Google AI API Key
+
+Required for Marvin/Gemini:
+```
+GOOGLE_API_KEY=your_key_here
+```
+
+### Telnyx (optional, for SMS)
+
+1. Create account at https://telnyx.com
+2. Buy a messaging-enabled phone number
+3. Create a messaging profile, set webhook URL: `https://your-domain.com/webhooks/telnyx`
+4. Create an API key
+
+## Manual Installation
+
+### 1. Copy Files
+
+```bash
+sudo mkdir -p /opt/daphne
+sudo cp -r daphne pyproject.toml uv.lock README.md /opt/daphne/
+```
+
+### 2. Install Dependencies
+
+```bash
+cd /opt/daphne
+
+# Install uv if needed
 curl -LsSf https://astral.sh/uv/install.sh | sh
-source $HOME/.cargo/env
 
-# Create app user (optional but recommended)
-adduser --disabled-password --gecos "" daphne
-su - daphne
-
-# Clone repository
-git clone https://github.com/your-username/Daphne.git /home/daphne/daphne
-cd /home/daphne/daphne
-
-# Create .env file
-cp .env.example .env
-nano .env  # Edit with your config
+# Sync (includes Telnyx/FastAPI extras)
+uv sync --extra sms
 ```
 
-### 3. Install Application
+### 3. Configure
 
 ```bash
-# Install dependencies
-uv sync
-
-# Or with pip
-python3 -m venv venv
-source venv/bin/activate
-pip install -e .
+sudo nano /opt/daphne/.env
 ```
 
-### 4. Create Systemd Services
+Required:
+```bash
+GOOGLE_API_KEY=your_google_api_key
+GRAPHITI_MCP_URL=http://localhost:8082/mcp
 
-Create service files:
-
-**`/etc/systemd/system/daphne-mcp.service`**
-```ini
-[Unit]
-Description=Daphne MCP Server
-After=network.target
-
-[Service]
-Type=simple
-User=daphne
-WorkingDirectory=/home/daphne/daphne
-Environment="PATH=/home/daphne/daphne/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/daphne/daphne/.venv/bin/python -m src.main
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-# Environment variables (or use .env file)
-# EnvironmentFile=/home/daphne/daphne/.env
-
-[Install]
-WantedBy=multi-user.target
+# Server
+SMS_WEBHOOK_HOST=0.0.0.0
+SMS_WEBHOOK_PORT=8080
 ```
 
-**`/etc/systemd/system/daphne-webhooks.service`**
-```ini
-[Unit]
-Description=Daphne Webhook Server
-After=network.target
+Optional:
+```bash
+# Telnyx SMS
+TELNYX_API_KEY=KEYxxxxxxxxxxxxxx
+TELNYX_PHONE_NUMBER=+1234567890
 
-[Service]
-Type=simple
-User=daphne
-WorkingDirectory=/home/daphne/daphne
-Environment="PATH=/home/daphne/daphne/.venv/bin:/usr/local/bin:/usr/bin:/bin"
-ExecStart=/home/daphne/daphne/.venv/bin/python -m src.webhooks
-Restart=always
-RestartSec=10
-StandardOutput=journal
-StandardError=journal
-
-# Environment variables (or use .env file)
-# EnvironmentFile=/home/daphne/daphne/.env
-
-[Install]
-WantedBy=multi-user.target
+# Chat frontend auth
+CHAT_AUTH_SECRET=a-long-random-string
+CHAT_ALLOWED_PHONES=+61412345678,+61498765432
 ```
 
-If using `uv`:
-```ini
-ExecStart=/home/daphne/.local/bin/uv run daphne
-# or
-ExecStart=/home/daphne/daphne/.venv/bin/daphne
-```
-
-### 5. Enable and Start Services
+### 4. Install Systemd Service
 
 ```bash
-# Reload systemd
-systemctl daemon-reload
-
-# Enable services (start on boot)
-systemctl enable daphne-mcp.service
-systemctl enable daphne-webhooks.service
-
-# Start services
-systemctl start daphne-mcp.service
-systemctl start daphne-webhooks.service
-
-# Check status
-systemctl status daphne-mcp.service
-systemctl status daphne-webhooks.service
+sudo cp scripts/daphne.service /etc/systemd/system/
+sudo systemctl daemon-reload
 ```
 
-## Deployment Workflow
-
-### Update Application
+## Service Management
 
 ```bash
-cd /home/daphne/daphne
-git pull
-# If dependencies changed:
-uv sync  # or: source venv/bin/activate && pip install -e .
-systemctl restart daphne-mcp.service
-systemctl restart daphne-webhooks.service
+# Start / stop / restart
+sudo systemctl start daphne
+sudo systemctl stop daphne
+sudo systemctl restart daphne
+
+# Enable on boot
+sudo systemctl enable daphne
+
+# Status
+sudo systemctl status daphne
+
+# Logs (follow)
+sudo journalctl -u daphne -f
+
+# Last 100 lines
+sudo journalctl -u daphne -n 100
 ```
 
-### View Logs
+Or use the helper script:
+```bash
+sudo ./scripts/deploy.sh status
+sudo ./scripts/deploy.sh logs
+sudo ./scripts/deploy.sh restart
+```
+
+## Updating
 
 ```bash
-# View logs
-journalctl -u daphne-mcp.service -f
-journalctl -u daphne-webhooks.service -f
-
-# View last 100 lines
-journalctl -u daphne-mcp.service -n 100
-
-# View logs since boot
-journalctl -u daphne-mcp.service -b
+sudo ./scripts/update.sh
 ```
 
-### Monitor Services
+This pulls latest code, copies files (preserving `.env`), syncs deps, and restarts.
 
-```bash
-# Check status
-systemctl status daphne-mcp.service
-systemctl status daphne-webhooks.service
+## Network
 
-# Check if running
-systemctl is-active daphne-mcp.service
-systemctl is-active daphne-webhooks.service
+| Service | Default Port | Purpose |
+|---------|-------------|---------|
+| daphne  | 8080        | Chat frontend + Telnyx webhooks + API |
 
-# Restart services
-systemctl restart daphne-mcp.service
-systemctl restart daphne-webhooks.service
-```
-
-## Network Configuration
-
-### Expose Ports (if needed)
-
-In Proxmox container config:
-- Port 8000 → MCP server
-- Port 8080 → Webhook server
-
-Or use reverse proxy (nginx/caddy) in container or host.
-
-### Firewall (if using ufw)
-
-```bash
-ufw allow 8000/tcp  # MCP server
-ufw allow 8080/tcp  # Webhook server
-```
-
-## Reverse Proxy (Optional)
-
-### Nginx Example
+### Reverse Proxy (Nginx)
 
 ```nginx
-# /etc/nginx/sites-available/daphne
 server {
     listen 80;
     server_name daphne.yourdomain.com;
-
-    location /mcp {
-        proxy_pass http://localhost:8000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-    }
 
     location / {
         proxy_pass http://localhost:8080;
@@ -228,120 +191,27 @@ server {
 }
 ```
 
-## Development vs Production
+Add SSL:
+```bash
+sudo certbot --nginx -d daphne.yourdomain.com
+```
 
-### Development (with reload)
+## Proxmox LXC Notes
 
-For development, you can run services manually with reload:
+1. Use Ubuntu 22.04+ or Debian 12 template
+2. 1GB RAM is sufficient (no Neo4j — Graphiti runs separately)
+3. If Graphiti MCP runs on the same Proxmox host, use the host IP in `GRAPHITI_MCP_URL`
+4. For ngrok/Cloudflare Tunnel access during dev:
+   ```bash
+   # From your dev machine
+   ngrok http --url=your-subdomain.ngrok-free.dev 8080
+   ```
+
+## Uninstalling
 
 ```bash
-# Terminal 1
-cd /home/daphne/daphne
-source .venv/bin/activate  # or use uv
-DAPHNE_RELOAD=1 python -m src.main
-
-# Terminal 2
-cd /home/daphne/daphne
-source .venv/bin/activate
-python -m src.webhooks  # reload enabled by default
+sudo ./scripts/uninstall-service.sh
 ```
 
-Or create separate dev services that use reload.
-
-### Production (systemd)
-
-Systemd services run without reload for stability.
-
-## Backup
-
-### Database Backup
-
-```bash
-# Create backup script
-cat > /home/daphne/backup-db.sh << 'EOF'
-#!/bin/bash
-BACKUP_DIR=/home/daphne/backups
-mkdir -p $BACKUP_DIR
-cp /home/daphne/daphne/daphne.db $BACKUP_DIR/daphne-$(date +%Y%m%d-%H%M%S).db
-# Keep last 7 days
-find $BACKUP_DIR -name "daphne-*.db" -mtime +7 -delete
-EOF
-
-chmod +x /home/daphne/backup-db.sh
-
-# Add to crontab
-crontab -e
-# Add: 0 2 * * * /home/daphne/backup-db.sh
-```
-
-## Troubleshooting
-
-### Service won't start
-
-```bash
-# Check logs
-journalctl -u daphne-mcp.service -n 50
-journalctl -u daphne-webhooks.service -n 50
-
-# Check if port is in use
-netstat -tulpn | grep -E '8000|8080'
-
-# Test manually
-cd /home/daphne/daphne
-source .venv/bin/activate
-python -m src.main  # Should show errors
-```
-
-### Permission issues
-
-```bash
-# Ensure user owns directory
-chown -R daphne:daphne /home/daphne/daphne
-
-# Check file permissions
-ls -la /home/daphne/daphne
-```
-
-### Database issues
-
-```bash
-# Check database file
-ls -lh /home/daphne/daphne/daphne.db
-
-# Check permissions
-chmod 644 /home/daphne/daphne/daphne.db
-```
-
-## Alternative: Docker Compose (Simpler Container Option)
-
-If you prefer containers but want simplicity:
-
-**`docker-compose.yml`**
-```yaml
-version: '3.8'
-
-services:
-  daphne-mcp:
-    build: .
-    command: python -m src.main
-    ports:
-      - "8000:8000"
-    env_file:
-      - .env
-    volumes:
-      - ./daphne.db:/app/daphne.db
-    restart: unless-stopped
-
-  daphne-webhooks:
-    build: .
-    command: python -m src.webhooks
-    ports:
-      - "8080:8080"
-    env_file:
-      - .env
-    volumes:
-      - ./daphne.db:/app/daphne.db
-    restart: unless-stopped
-```
-
-But LXC + systemd is more native to Proxmox and gives better visibility.
+Stops the service, removes the systemd unit. Optionally removes `/opt/daphne`.
+Graphiti MCP and its data are not touched.

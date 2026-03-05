@@ -32,6 +32,9 @@ ENV/
 .env
 .env.local
 
+# Kamal secrets (copy from .kamal/secrets.example)
+.kamal/secrets
+
 # Database
 *.db
 *.sqlite

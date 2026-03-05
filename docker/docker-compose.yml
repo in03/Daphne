@@ -1,0 +1,85 @@
+# Daphne Full Stack: FalkorDB + Graphiti MCP + Daphne SMS
+#
+# Run from project root: docker compose -f docker/docker-compose.yml up -d
+#
+# Services:
+#   - FalkorDB: Graph database (Redis protocol)
+#   - Graphiti MCP: Knowledge graph server (requires OPENAI_API_KEY)
+#   - Daphne SMS: Web chat + Telnyx webhooks + reminder scheduler
+
+services:
+  # FalkorDB - Graph Database (Redis-compatible)
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: daphne-falkordb
+    ports:
+      - "6379:6379"   # Redis protocol
+      - "3000:3000"   # FalkorDB Browser UI
+    environment:
+      - BROWSER=1
+    volumes:
+      - falkordb_data:/var/lib/falkordb/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Graphiti MCP Server (public image with OpenAI)
+  graphiti-mcp:
+    image: zepai/knowledge-graph-mcp:standalone
+    container_name: daphne-graphiti-mcp
+    ports:
+      - "8000:8000"   # MCP Server endpoint
+    environment:
+      # Option 1: Pass via environment variable (set in Dockge)
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      # Option 2: Can also be in config.yaml (see below)
+      
+      # FalkorDB Connection
+      - FALKORDB_URI=redis://falkordb:6379
+      - FALKORDB_DATABASE=daphne
+      
+      # Graphiti Configuration
+      - GRAPHITI_GROUP_ID=daphne
+      - SEMAPHORE_LIMIT=10
+      
+      # Config file path (if using config.yaml)
+      - CONFIG_PATH=/app/mcp/config/config.yaml
+    volumes:
+      # Option 2: Mount config file (if Dockge supports file mounts)
+      # Uncomment if you want to use config.yaml instead of env vars
+      # - ./config.yaml:/app/mcp/config/config.yaml:ro
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Daphne SMS: Web chat frontend, Telnyx webhooks, reminder scheduler
+  daphne-sms:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: daphne-sms
+    command: daphne-sms
+    ports:
+      - "8080:8080"
+    environment:
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - GRAPHITI_MCP_URL=http://graphiti-mcp:8000/mcp
+      - TELNYX_API_KEY=${TELNYX_API_KEY:-}
+      - TELNYX_PHONE_NUMBER=${TELNYX_PHONE_NUMBER:-}
+      - SMS_WEBHOOK_HOST=0.0.0.0
+      - SMS_WEBHOOK_PORT=8080
+      - CHAT_AUTH_SECRET=${CHAT_AUTH_SECRET:-dev-secret-change-in-production}
+      - CHAT_ALLOWED_PHONES=${CHAT_ALLOWED_PHONES:-}
+    depends_on:
+      graphiti-mcp:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  falkordb_data:
+    driver: local

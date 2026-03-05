@@ -15,17 +15,33 @@ class Settings(BaseSettings):
         default="", description="ElevenLabs webhook HMAC secret for signature verification"
     )
 
-    # Database
-    database_url: str = Field(
-        default="sqlite+aiosqlite:///./daphne.db",
-        description="SQLAlchemy database URL",
+    # Neo4j Graph Database
+    neo4j_uri: str = Field(
+        default="bolt://localhost:7687",
+        description="Neo4j connection URI",
+    )
+    neo4j_username: str = Field(
+        default="neo4j",
+        description="Neo4j username",
+    )
+    neo4j_password: str = Field(
+        default="password",
+        description="Neo4j password",
+    )
+    neo4j_database: str = Field(
+        default="neo4j",
+        description="Neo4j database name",
     )
 
-    # Server
+    # MCP Server
     mcp_server_host: str = Field(default="0.0.0.0", description="MCP server host")
     mcp_server_port: int = Field(default=8000, description="MCP server port")
     mcp_auth_token: str = Field(default="", description="Bearer token for MCP server authentication")
     admin_token: str = Field(default="", description="Token for admin dashboard access")
+
+    # Webhook Server
+    webhook_host: str = Field(default="0.0.0.0", description="Webhook server host")
+    webhook_port: int = Field(default=8001, description="Webhook server port")
 
     # Twilio (optional SMS failover)
     twilio_account_sid: str = Field(default="", description="Twilio Account SID")
@@ -44,6 +60,7 @@ class Settings(BaseSettings):
         "env_file": ".env",
         "env_file_encoding": "utf-8",
         "case_sensitive": False,
+        "extra": "ignore",  # Allow extra fields (like GOOGLE_API_KEY for ADK)
     }
 
 

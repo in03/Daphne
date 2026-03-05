@@ -1,0 +1,69 @@
+# Daphne Full Stack - FalkorDB + Graphiti MCP + Daphne SMS
+#
+# Preferred: Run from project root:
+#   docker compose -f docker/docker-compose.yml up -d
+#
+# Or from project root with this file:
+#   docker compose -f scripts/docker-compose.yml up -d
+
+services:
+  falkordb:
+    image: falkordb/falkordb:latest
+    container_name: daphne-falkordb
+    ports:
+      - "6379:6379"
+      - "3000:3000"
+    environment:
+      - BROWSER=1
+    volumes:
+      - falkordb_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-p", "6379", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  graphiti-mcp:
+    image: zepai/knowledge-graph-mcp:standalone
+    container_name: daphne-graphiti-mcp
+    ports:
+      - "8000:8000"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+      - FALKORDB_URI=redis://falkordb:6379
+      - FALKORDB_DATABASE=daphne
+      - GRAPHITI_GROUP_ID=daphne
+      - SEMAPHORE_LIMIT=10
+      - CONFIG_PATH=/app/mcp/config/config.yaml
+    depends_on:
+      falkordb:
+        condition: service_healthy
+    restart: unless-stopped
+
+  daphne-sms:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    container_name: daphne-sms
+    command: daphne-sms
+    ports:
+      - "8080:8080"
+    environment:
+      - GOOGLE_API_KEY=${GOOGLE_API_KEY}
+      - GRAPHITI_MCP_URL=http://graphiti-mcp:8000/mcp
+      - TELNYX_API_KEY=${TELNYX_API_KEY:-}
+      - TELNYX_PHONE_NUMBER=${TELNYX_PHONE_NUMBER:-}
+      - SMS_WEBHOOK_HOST=0.0.0.0
+      - SMS_WEBHOOK_PORT=8080
+      - CHAT_AUTH_SECRET=${CHAT_AUTH_SECRET:-dev-secret-change-in-production}
+      - CHAT_ALLOWED_PHONES=${CHAT_ALLOWED_PHONES:-}
+    depends_on:
+      graphiti-mcp:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  falkordb_data:
+    driver: local

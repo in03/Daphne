@@ -13,36 +13,22 @@ These webhooks are configured in:
 import asyncio
 import logging
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 from elevenlabs import AsyncElevenLabs, ElevenLabs
 from elevenlabs.conversational_ai.conversation import (
-    AgentChatResponsePartType,
-    AsyncAudioInterface,
-    AsyncConversation,
-    ConversationInitiationData,
-)
+    AgentChatResponsePartType, AsyncAudioInterface, AsyncConversation,
+    ConversationInitiationData)
 from elevenlabs.errors import BadRequestError
 from fastapi import FastAPI, Form, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
-from sqlalchemy import select
 
 from .config import settings
-from .database import (
-    ConversationContext,
-    List,
-    ListItem,
-    Note,
-    Reminder,
-    User,
-    get_all_user_lists,
-    get_or_create_user,
-    get_pending_reminders,
-    get_recent_conversation_context,
-    get_session,
-    save_conversation_context,
-)
+from .database import (get_all_relationship_types, get_or_create_user,
+                       get_pending_reminders, get_recent_conversation_context,
+                       get_session, save_conversation_context, update_user)
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +38,18 @@ app = FastAPI(
     description="Webhook handlers for ElevenLabs post-call events",
     version="0.1.0",
 )
+
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize database on startup."""
+    from .database import init_db
+    try:
+        await init_db()
+        logger.info("Database initialized with constraints and indexes")
+    except Exception as e:
+        logger.error(f"Failed to initialize database: {e}")
+
 
 # Sync ElevenLabs client for webhook signature verification
 _elevenlabs_client = None
@@ -258,16 +256,14 @@ async def handle_transcription_webhook(event: dict[str, Any]) -> None:
         logger.info(f"No transcript content for conversation {data.conversation_id}")
         return
 
-    # Save to database
-    async with await get_session() as session:
-        user = await get_or_create_user(session, user_id)
-        await save_conversation_context(
-            session,
-            user.id,
-            summary=transcript_text,
-            conversation_id=data.conversation_id,
-        )
-        logger.info(f"Saved transcript for user {user_id}, conversation {data.conversation_id}")
+    # Save to database (Neo4j)
+    await get_or_create_user(user_id)
+    await save_conversation_context(
+        user_id,
+        summary=transcript_text,
+        conversation_id=data.conversation_id,
+    )
+    logger.info(f"Saved transcript for user {user_id}, conversation {data.conversation_id}")
 
 
 async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
@@ -303,9 +299,6 @@ async def handle_call_failure_webhook(event: dict[str, Any]) -> None:
                 f"CallStatus={body.get('CallStatus')}"
             )
 
-    # TODO: Could notify the scheduler to retry or trigger SMS fallback
-    # For now, the scheduler handles retries on its own interval
-
 
 # =========================================================================
 # TWILIO SMS WEBHOOK
@@ -337,6 +330,266 @@ class NoOpAudioInterface(AsyncAudioInterface):
         pass
 
 
+# =========================================================================
+# CONVERSATION SESSION MANAGEMENT
+# =========================================================================
+
+class ConversationSession:
+    """
+    Manages an active ElevenLabs conversation for a user.
+    
+    This allows multiple SMS messages to be sent to the same conversation,
+    rather than creating a new conversation for each message.
+    """
+
+    def __init__(self, phone_number: str, conversation: AsyncConversation):
+        self.phone_number = phone_number
+        self.conversation = conversation
+        self.created_at = datetime.now(UTC)
+
+        # Response tracking - reset for each message
+        self.agent_response_text = ""
+        self.response_complete = asyncio.Event()
+        self.last_response_time: float | None = None
+
+        # MCP tool tracking
+        self.active_mcp_tools: dict[str, Any] = {}
+        self.tool_tracking_lock = asyncio.Lock()
+
+        # Session state
+        self.is_active = True
+        self.message_count = 0
+
+    def _check_and_set_complete(self):
+        """Check if response is complete (have text and no active tools)."""
+        if self.agent_response_text and len(self.active_mcp_tools) == 0:
+            if not self.response_complete.is_set():
+                logger.debug(f"[{self.phone_number}] No active tools, marking response complete")
+                self.response_complete.set()
+
+    async def on_agent_chat_response_part(self, text: str, part_type):
+        """Called when agent sends text response parts."""
+        if part_type == AgentChatResponsePartType.START:
+            self.agent_response_text = text
+            logger.debug(f"[{self.phone_number}] Agent response START: {text[:50]}...")
+        elif part_type == AgentChatResponsePartType.DELTA:
+            self.agent_response_text += text
+        elif part_type == AgentChatResponsePartType.STOP:
+            self.agent_response_text += text
+            self.last_response_time = time.time()
+            logger.debug(f"[{self.phone_number}] Agent response STOP, length: {len(self.agent_response_text)}")
+            async with self.tool_tracking_lock:
+                self._check_and_set_complete()
+
+    async def on_agent_response(self, response: str):
+        """Called when agent finishes responding (fallback)."""
+        self.agent_response_text = response
+        self.last_response_time = time.time()
+        logger.debug(f"[{self.phone_number}] Agent response (fallback): {response[:50]}...")
+        async with self.tool_tracking_lock:
+            self._check_and_set_complete()
+
+    async def track_mcp_tool_call(self, message: dict):
+        """Track MCP tool call state."""
+        mcp_tool_call = message.get("mcp_tool_call", {})
+        tool_call_id = mcp_tool_call.get("tool_call_id")
+        tool_name = mcp_tool_call.get("tool_name")
+        state = mcp_tool_call.get("state")
+
+        async with self.tool_tracking_lock:
+            if state in ("loading", "awaiting_approval"):
+                self.active_mcp_tools[tool_call_id] = {
+                    "tool_name": tool_name,
+                    "state": state,
+                    "start_time": time.time()
+                }
+                logger.info(f"[{self.phone_number}] MCP tool started: {tool_name} (ID: {tool_call_id})")
+            elif state in ("success", "failure"):
+                if tool_call_id in self.active_mcp_tools:
+                    tool_info = self.active_mcp_tools.pop(tool_call_id)
+                    duration = time.time() - tool_info["start_time"]
+                    logger.info(f"[{self.phone_number}] MCP tool completed: {tool_name} ({state}, {duration:.2f}s)")
+                    self._check_and_set_complete()
+
+    def reset_for_new_message(self):
+        """Reset response state for a new incoming message."""
+        self.agent_response_text = ""
+        self.response_complete.clear()
+        self.last_response_time = None
+        self.active_mcp_tools.clear()
+        self.message_count += 1
+
+    async def send_message_and_wait(self, message: str, timeout: float = 120.0) -> str:
+        """Send a message and wait for the agent's response."""
+        self.reset_for_new_message()
+
+        logger.debug(f"[{self.phone_number}] Sending message #{self.message_count}: {message[:50]}...")
+        await self.conversation.send_user_message(message)
+
+        try:
+            await asyncio.wait_for(self.response_complete.wait(), timeout=timeout)
+            response = self.agent_response_text.strip()
+            logger.info(f"[{self.phone_number}] Got response: {response[:50]}...")
+            return response
+        except TimeoutError:
+            if self.agent_response_text:
+                logger.warning(f"[{self.phone_number}] Timeout but have partial response")
+                return self.agent_response_text.strip()
+            logger.warning(f"[{self.phone_number}] Timeout waiting for response")
+            return "Sorry, I'm taking too long. Please try again."
+
+    def mark_ended(self):
+        """Mark this session as ended."""
+        self.is_active = False
+        logger.info(f"[{self.phone_number}] Session ended after {self.message_count} messages")
+
+
+# Global registry of active conversation sessions per phone number
+_active_sessions: dict[str, ConversationSession] = {}
+_sessions_lock = asyncio.Lock()
+
+
+async def get_or_create_session(phone_number: str) -> ConversationSession:
+    """
+    Get existing conversation session or create a new one.
+    
+    This allows follow-up SMS messages to continue the same conversation.
+    """
+    async with _sessions_lock:
+        # Check for existing active session
+        if phone_number in _active_sessions:
+            session = _active_sessions[phone_number]
+            if session.is_active and session.conversation._task and not session.conversation._task.done():
+                logger.info(f"[{phone_number}] Reusing existing conversation session")
+                return session
+            else:
+                # Session ended, remove it
+                logger.debug(f"[{phone_number}] Existing session is no longer active, creating new one")
+                del _active_sessions[phone_number]
+
+        # Create new session
+        logger.info(f"[{phone_number}] Creating new conversation session")
+        session = await _create_new_session(phone_number)
+        _active_sessions[phone_number] = session
+        return session
+
+
+async def _create_new_session(phone_number: str) -> ConversationSession:
+    """Create a new ElevenLabs conversation session."""
+    # Build user context
+    try:
+        dynamic_vars = await build_user_context_for_sms(phone_number)
+        logger.debug(f"[{phone_number}] Built context: {dynamic_vars}")
+    except Exception as e:
+        logger.error(f"[{phone_number}] Failed to build context: {e}")
+        dynamic_vars = {"user_id": phone_number}
+
+    # Create client and config
+    client = AsyncElevenLabs(api_key=settings.elevenlabs_api_key)
+    config = ConversationInitiationData(
+        dynamic_variables=dynamic_vars,
+        user_id=phone_number,
+    )
+
+    # Create placeholder session (will be populated with conversation)
+    session = None
+
+    # Patch SDK methods (same as before)
+    async def patched_start_session(self):
+        if self.requires_auth:
+            response = await self.client.conversational_ai.conversations.get_signed_url(
+                agent_id=self.agent_id
+            )
+            signed_url = response.signed_url
+            from elevenlabs.version import __version__
+            separator = "&" if "?" in signed_url else "?"
+            ws_url = f"{signed_url}{separator}source=python_sdk&version={__version__}"
+        else:
+            ws_url = self._get_wss_url()
+        self._task = asyncio.create_task(self._run(ws_url))
+
+    original_handle_message = AsyncConversation._handle_message_core_async
+
+    async def patched_handle_message(self, message, message_handler):
+        message_type = message.get("type")
+        if message_type == "mcp_tool_call" and session:
+            await session.track_mcp_tool_call(message)
+        elif message_type == "agent_tool_response":
+            tool_response = message.get("agent_tool_response", {})
+            logger.info(f"Agent tool response: {tool_response.get('tool_name')} (error: {tool_response.get('is_error', False)})")
+        await original_handle_message(self, message, message_handler)
+
+    # Apply patches
+    AsyncConversation.start_session = patched_start_session
+    AsyncConversation._handle_message_core_async = patched_handle_message
+
+    # Use a holder dict so callbacks can reference the session after it's created
+    session_holder: dict[str, ConversationSession | None] = {"session": None}
+
+    async def chat_response_callback(text: str, part_type):
+        """Route chat response to session."""
+        if session_holder["session"]:
+            await session_holder["session"].on_agent_chat_response_part(text, part_type)
+
+    async def agent_response_callback(response: str):
+        """Route agent response to session."""
+        if session_holder["session"]:
+            await session_holder["session"].on_agent_response(response)
+
+    # Create conversation with callbacks
+    conversation = AsyncConversation(
+        client=client,
+        agent_id=settings.elevenlabs_agent_id,
+        user_id=phone_number,
+        requires_auth=True,
+        audio_interface=NoOpAudioInterface(),
+        config=config,
+        callback_agent_chat_response_part=chat_response_callback,
+        callback_agent_response=agent_response_callback,
+    )
+
+    # Create session object and register it with the holder
+    session = ConversationSession(phone_number, conversation)
+    session_holder["session"] = session
+
+    # Start the conversation
+    await conversation.start_session()
+
+    # Wait for initialization
+    max_wait = 5.0
+    waited = 0.0
+    while conversation._conversation_id is None and waited < max_wait:
+        await asyncio.sleep(0.1)
+        waited += 0.1
+
+    if conversation._conversation_id is None:
+        raise RuntimeError(f"Conversation failed to initialize for {phone_number}")
+
+    logger.info(f"[{phone_number}] New session initialized (conv_id: {conversation._conversation_id[:20]}...)")
+
+    # Start background cleanup when conversation ends
+    asyncio.create_task(_monitor_session_end(phone_number, session))
+
+    return session
+
+
+async def _monitor_session_end(phone_number: str, session: ConversationSession):
+    """Monitor for conversation end and clean up."""
+    try:
+        if session.conversation._task:
+            await session.conversation._task
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logger.warning(f"[{phone_number}] Conversation task error: {e}")
+    finally:
+        session.mark_ended()
+        async with _sessions_lock:
+            if phone_number in _active_sessions and _active_sessions[phone_number] is session:
+                del _active_sessions[phone_number]
+                logger.info(f"[{phone_number}] Session removed from active sessions")
+
+
 async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     """
     Build context data for an SMS user.
@@ -347,54 +600,48 @@ async def build_user_context_for_sms(phone_number: str) -> dict[str, Any]:
     Returns:
         Dictionary of dynamic variables for the conversation
     """
-    async with await get_session() as session:
-        # Use phone number as user_id
-        user = await get_or_create_user(session, phone_number)
+    # Get or create user
+    user = await get_or_create_user(phone_number)
 
-        # Update user's phone number if not set
-        if not user.phone_number:
-            user.phone_number = phone_number
-            await session.commit()
+    # Update user's phone number if not set
+    if not user.get("phone_number"):
+        await update_user(phone_number, phone_number=phone_number)
 
-        # Get last 5 conversations
-        recent_contexts = await get_recent_conversation_context(session, user.id, limit=5)
-        recent_conversations = "None yet."
-        if recent_contexts:
-            convos = []
-            for i, ctx in enumerate(recent_contexts, 1):
-                convos.append(f"{i}. {ctx.summary}")
-            recent_conversations = "\n".join(convos)
+    # Get last 5 conversations
+    recent_contexts = await get_recent_conversation_context(phone_number, limit=5)
+    recent_conversations = "None yet."
+    if recent_contexts:
+        convos = []
+        for i, ctx in enumerate(recent_contexts, 1):
+            convos.append(f"{i}. {ctx.get('summary', '')}")
+        recent_conversations = "\n".join(convos)
 
-        # Get pending reminders count
-        pending_reminders = await get_pending_reminders(session, user.id)
-        reminder_count = len(pending_reminders)
+    # Get pending reminders count
+    pending_reminders = await get_pending_reminders(phone_number)
+    reminder_count = len(pending_reminders)
 
-        # Get list names
-        user_lists = await get_all_user_lists(session, user.id)
-        list_names = [lst.name for lst in user_lists[:5]]
+    # Get relationship types (the user's "lists")
+    user_lists = await get_all_relationship_types(phone_number)
 
-        # Note: current_time is provided by ElevenLabs as system__time, no need to include it
-        # user_id is ALSO in ConversationInitiationData for routing, but the agent needs it
-        # in dynamic_variables to pass to MCP tools like set_reminder
-
-        return {
-            "user_id": phone_number,
-            "recent_conversations": recent_conversations,
-            "pending_reminder_count": reminder_count,
-            "user_lists": ", ".join(list_names) if list_names else "None yet.",
-        }
+    return {
+        "user_id": phone_number,
+        "recent_conversations": recent_conversations,
+        "pending_reminder_count": reminder_count,
+        "user_lists": ", ".join(user_lists[:5]) if user_lists else "None yet.",
+    }
 
 
 async def process_sms_with_elevenlabs(
     phone_number: str,
     message: str,
-    timeout_seconds: float = 30.0,
+    timeout_seconds: float = 120.0,
 ) -> str:
     """
     Process an SMS message through ElevenLabs conversational AI.
     
-    Creates a text-only conversation, sends the user's message,
-    waits for the agent response, then closes the session.
+    Uses session management to reuse existing conversations for follow-up messages.
+    New conversations are created automatically when needed and stay alive
+    until the server ends them via mutual silence detection.
     
     Args:
         phone_number: User's phone number (used as user_id)
@@ -408,230 +655,24 @@ async def process_sms_with_elevenlabs(
         logger.error("ElevenLabs API key or Agent ID not configured")
         return "Sorry, I'm not configured properly. Please try again later."
 
-    # Build user context
     try:
-        dynamic_vars = await build_user_context_for_sms(phone_number)
-        logger.debug(f"Built context for {phone_number}: {dynamic_vars}")
-    except Exception as e:
-        logger.error(f"Failed to build user context for {phone_number}: {e}", exc_info=True)
-        dynamic_vars = {"user_id": phone_number}  # At minimum, agent needs user_id for tools
+        # Get or create a conversation session for this user
+        session = await get_or_create_session(phone_number)
 
-    # Create async ElevenLabs client
-    client = AsyncElevenLabs(api_key=settings.elevenlabs_api_key)
+        # Send message and wait for response
+        response = await session.send_message_and_wait(message, timeout=timeout_seconds)
 
-    # Track the agent's response (use chat response parts for text)
-    agent_response_text = ""
-    response_complete = asyncio.Event()
-    last_response_time = None
-
-    # Track MCP tool calls to ensure we wait for completion
-    active_mcp_tools = {}  # tool_call_id -> state
-    tool_tracking_lock = asyncio.Lock()
-
-    def check_and_set_complete():
-        """Check if we should mark response as complete (no active tools and have text)."""
-        # Only mark complete if we have text AND no active tools
-        if agent_response_text and len(active_mcp_tools) == 0:
-            if not response_complete.is_set():
-                logger.debug("No active tools, marking response complete")
-                response_complete.set()
-
-    async def on_agent_chat_response_part(text: str, part_type):
-        """Called when agent sends text response parts (streaming)."""
-        nonlocal agent_response_text, last_response_time
-
-        if part_type == AgentChatResponsePartType.START:
-            agent_response_text = text
-            logger.debug(f"Agent response START: {text[:50]}...")
-        elif part_type == AgentChatResponsePartType.DELTA:
-            agent_response_text += text
-        elif part_type == AgentChatResponsePartType.STOP:
-            agent_response_text += text
-            last_response_time = time.time()
-            logger.debug(f"Agent response STOP, final length: {len(agent_response_text)}")
-            # Check if we can mark complete (may have active tools)
-            async with tool_tracking_lock:
-                check_and_set_complete()
-
-    async def on_agent_response(response: str):
-        """Called when agent finishes responding (fallback)."""
-        nonlocal agent_response_text, last_response_time
-        agent_response_text = response
-        last_response_time = time.time()
-        logger.debug(f"Agent response (fallback): {response[:50]}...")
-        # Check if we can mark complete
-        async with tool_tracking_lock:
-            check_and_set_complete()
-
-    # Create conversation config with dynamic variables
-    config = ConversationInitiationData(
-        dynamic_variables=dynamic_vars,
-        user_id=phone_number,
-    )
-
-    # Create the conversation
-    conversation = None
-    try:
-        # Workaround for SDK bug: AsyncConversation.start_session() calls _get_signed_url()
-        # synchronously, but it should await it. We'll patch start_session to handle this.
-        original_start_session = AsyncConversation.start_session
-
-        async def patched_start_session(self):
-            """Patched version that properly awaits get_signed_url for async clients."""
-            if self.requires_auth:
-                # Get signed URL manually with await
-                response = await self.client.conversational_ai.conversations.get_signed_url(
-                    agent_id=self.agent_id
-                )
-                signed_url = response.signed_url
-                # Append source and version query parameters
-                from elevenlabs.version import __version__
-                separator = "&" if "?" in signed_url else "?"
-                ws_url = f"{signed_url}{separator}source=python_sdk&version={__version__}"
-            else:
-                ws_url = self._get_wss_url()
-
-            self._task = asyncio.create_task(self._run(ws_url))
-
-        # Patch the method
-        AsyncConversation.start_session = patched_start_session
-
-        # Patch message handler to track MCP tool calls
-        original_handle_message_core_async = AsyncConversation._handle_message_core_async
-
-        async def patched_handle_message_core_async(self, message, message_handler):
-            """Patched message handler that tracks MCP tool calls and agent_tool_response."""
-            message_type = message.get("type")
-
-            # Track MCP tool calls
-            if message_type == "mcp_tool_call":
-                mcp_tool_call = message.get("mcp_tool_call", {})
-                tool_call_id = mcp_tool_call.get("tool_call_id")
-                tool_name = mcp_tool_call.get("tool_name")
-                state = mcp_tool_call.get("state")  # loading, awaiting_approval, success, failure
-
-                async with tool_tracking_lock:
-                    if state in ("loading", "awaiting_approval"):
-                        active_mcp_tools[tool_call_id] = {
-                            "tool_name": tool_name,
-                            "state": state,
-                            "start_time": time.time()
-                        }
-                        logger.info(f"MCP tool call started: {tool_name} (ID: {tool_call_id}, state: {state})")
-                    elif state in ("success", "failure"):
-                        if tool_call_id in active_mcp_tools:
-                            tool_info = active_mcp_tools.pop(tool_call_id)
-                            duration = time.time() - tool_info["start_time"]
-                            logger.info(f"MCP tool call completed: {tool_name} (ID: {tool_call_id}, state: {state}, duration: {duration:.2f}s)")
-                            # Check if we should mark response complete now
-                            check_and_set_complete()
-                        else:
-                            logger.debug(f"MCP tool call completed (untracked): {tool_name} (ID: {tool_call_id}, state: {state})")
-
-            # Track agent_tool_response (non-MCP tools)
-            elif message_type == "agent_tool_response":
-                tool_response = message.get("agent_tool_response", {})
-                tool_name = tool_response.get("tool_name")
-                tool_call_id = tool_response.get("tool_call_id")
-                is_error = tool_response.get("is_error", False)
-                logger.info(f"Agent tool response: {tool_name} (ID: {tool_call_id}, error: {is_error})")
-
-            # Call original handler
-            await original_handle_message_core_async(self, message, message_handler)
-
-        # Apply the patch
-        AsyncConversation._handle_message_core_async = patched_handle_message_core_async
-
-        conversation = AsyncConversation(
-            client=client,
-            agent_id=settings.elevenlabs_agent_id,
-            user_id=phone_number,
-            requires_auth=True,  # Use auth with patched method
-            audio_interface=NoOpAudioInterface(),
-            config=config,
-            callback_agent_chat_response_part=on_agent_chat_response_part,
-            callback_agent_response=on_agent_response,  # Fallback
-        )
-
-        logger.info(f"Starting ElevenLabs conversation for {phone_number}")
-
-        # Start the session (now with our patched version)
-        await conversation.start_session()
-        logger.debug(f"Conversation session started for {phone_number}")
-
-        # Wait for conversation to be fully initialized (conversation_id set)
-        # This happens when conversation_initiation_metadata is received
-        max_wait_time = 5.0  # Maximum time to wait for initialization
-        wait_interval = 0.1  # Check every 100ms
-        waited = 0.0
-        while conversation._conversation_id is None and waited < max_wait_time:
-            await asyncio.sleep(wait_interval)
-            waited += wait_interval
-
-        if conversation._conversation_id is None:
-            logger.error(f"Conversation failed to initialize within {max_wait_time}s for {phone_number}")
-            return "Sorry, I'm having trouble starting our conversation. Please try again."
-
-        logger.debug(f"Conversation initialized (ID: {conversation._conversation_id[:20]}...) for {phone_number}")
-
-        # Small delay to ensure websocket is ready
-        await asyncio.sleep(0.5)
-
-        # Send the user's message
-        logger.debug(f"Sending user message to agent: {message[:50]}...")
-        await conversation.send_user_message(message)
-
-        # Wait for response with extended timeout
-        # Since transactions are quick and agent has built-in timeout, we use a longer timeout
-        # This allows MCP tools to complete without rushing
-        extended_timeout = max(timeout_seconds, 120.0)  # At least 120 seconds
-        try:
-            logger.debug(f"Waiting for agent response (timeout: {extended_timeout}s, tracking MCP tool calls)...")
-            await asyncio.wait_for(
-                response_complete.wait(),
-                timeout=extended_timeout,
-            )
-            logger.info(f"Received agent response for {phone_number}: {agent_response_text[:50]}...")
-        except TimeoutError:
-            # Check if we have active tools
-            async with tool_tracking_lock:
-                if active_mcp_tools:
-                    logger.warning(f"Timeout but {len(active_mcp_tools)} MCP tools still active for {phone_number}")
-                else:
-                    logger.warning(f"Timeout waiting for ElevenLabs response for {phone_number} after {extended_timeout}s")
-
-            # If we have partial text, return it
-            if agent_response_text:
-                logger.info(f"Returning partial response after timeout: {agent_response_text[:50]}...")
-                return agent_response_text.strip()
-            return "Sorry, I'm taking too long to respond. Please try again."
-
-        # Get the response
-        response_text = None
-        if agent_response_text:
-            response_text = agent_response_text.strip()
-        else:
-            logger.warning(f"No response text collected for {phone_number}")
-            response_text = "I didn't have anything to say. How can I help you?"
-
-        # No need to wait - tools are tracked and we wait for completion before marking response complete
-        # The agent will timeout naturally if needed
-
-        return response_text
+        return response
 
     except Exception as e:
-        logger.error(f"Error in ElevenLabs conversation for {phone_number}: {e}", exc_info=True)
-        import traceback
-        logger.error(f"Full traceback: {traceback.format_exc()}")
-        return f"Sorry, something went wrong: {str(e)[:100]}. Please try again."
-    finally:
-        # Clean up - no need to wait, tools are tracked and conversation will timeout naturally
-        if conversation:
-            try:
-                logger.debug(f"Ending conversation session for {phone_number}")
-                await conversation.end_session()
-            except Exception as e:
-                logger.warning(f"Error ending conversation session: {e}")
+        logger.error(f"[{phone_number}] Error processing SMS: {e}", exc_info=True)
+
+        # Try to clean up failed session
+        async with _sessions_lock:
+            if phone_number in _active_sessions:
+                del _active_sessions[phone_number]
+
+        return "Sorry, something went wrong. Please try again."
 
 
 def format_twilio_response(message: str) -> Response:
@@ -644,10 +685,15 @@ def format_twilio_response(message: str) -> Response:
     Returns:
         FastAPI Response with TwiML content
     """
+    import html
+
+    # Escape special XML characters to prevent broken TwiML
+    safe_message = html.escape(message)
     twiml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
-    <Message>{message}</Message>
+    <Message>{safe_message}</Message>
 </Response>"""
+    logger.debug(f"TwiML response: {twiml[:200]}...")
     return Response(content=twiml, media_type="application/xml")
 
 
@@ -717,7 +763,7 @@ async def handle_twilio_status(
 
 
 # =========================================================================
-# ADMIN DASHBOARD
+# ADMIN DASHBOARD (Graph-based view)
 # =========================================================================
 
 def check_admin_token(request: Request, token: str | None) -> bool:
@@ -786,91 +832,9 @@ async def admin_login():
     return HTMLResponse(content=html)
 
 
-@app.delete("/admin/api/{table}/{item_id}")
-async def admin_delete_item(request: Request, table: str, item_id: int, token: str | None = None):
-    """Delete an item from a table."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    valid_tables = {
-        "users": User,
-        "lists": List,
-        "items": ListItem,
-        "reminders": Reminder,
-        "notes": Note,
-        "conversations": ConversationContext,
-    }
-
-    if table not in valid_tables:
-        raise HTTPException(status_code=400, detail="Invalid table")
-
-    model = valid_tables[table]
-
-    async with await get_session() as session:
-        result = await session.execute(select(model).where(model.id == item_id))
-        item = result.scalar_one_or_none()
-        if not item:
-            raise HTTPException(status_code=404, detail="Item not found")
-        await session.delete(item)
-        await session.commit()
-
-    return Response(status_code=200, content="")
-
-
-@app.post("/admin/api/reminders/{item_id}")
-async def admin_update_reminder(
-    request: Request,
-    item_id: int,
-    status: str = Form(None),
-    retry_count: int = Form(None),
-    token: str | None = None,
-):
-    """Update a reminder's status or retry count."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    async with await get_session() as session:
-        result = await session.execute(select(Reminder).where(Reminder.id == item_id))
-        reminder = result.scalar_one_or_none()
-        if not reminder:
-            raise HTTPException(status_code=404, detail="Reminder not found")
-
-        if status is not None:
-            reminder.status = status
-        if retry_count is not None:
-            reminder.retry_count = retry_count
-        await session.commit()
-
-    return Response(status_code=200, content="Updated")
-
-
-@app.post("/admin/api/users/{item_id}")
-async def admin_update_user(
-    request: Request,
-    item_id: int,
-    phone_number: str = Form(None),
-    token: str | None = None,
-):
-    """Update a user's phone number."""
-    if not check_admin_token(request, token):
-        raise HTTPException(status_code=401, detail="Unauthorized")
-
-    async with await get_session() as session:
-        result = await session.execute(select(User).where(User.id == item_id))
-        user = result.scalar_one_or_none()
-        if not user:
-            raise HTTPException(status_code=404, detail="User not found")
-
-        if phone_number is not None:
-            user.phone_number = phone_number if phone_number else None
-        await session.commit()
-
-    return Response(status_code=200, content="Updated")
-
-
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_dashboard(request: Request, token: str | None = None):
-    """Admin dashboard with CRUD functionality using htmx."""
+    """Admin dashboard showing the knowledge graph."""
     if not check_admin_token(request, token):
         # Return page that checks localStorage and redirects
         html = """<!DOCTYPE html>
@@ -897,117 +861,137 @@ async def admin_dashboard(request: Request, token: str | None = None):
 </html>"""
         return HTMLResponse(content=html)
 
+    # Query Neo4j for dashboard data
     async with await get_session() as session:
-        users = (await session.execute(select(User))).scalars().all()
-        lists = (await session.execute(select(List))).scalars().all()
-        items = (await session.execute(select(ListItem))).scalars().all()
-        reminders = (await session.execute(select(Reminder))).scalars().all()
-        notes = (await session.execute(select(Note).limit(50))).scalars().all()
-        convos = (await session.execute(select(ConversationContext).limit(20))).scalars().all()
+        # Get users
+        users_result = await session.run("MATCH (u:User) RETURN u {.*, id: id(u)} as user")
+        users = [r["user"] async for r in users_result]
+
+        # Get entities (limit to recent 50)
+        entities_result = await session.run(
+            "MATCH (e:Entity) RETURN e {.*, id: id(e)} as entity ORDER BY e.created_at DESC LIMIT 50"
+        )
+        entities = [r["entity"] async for r in entities_result]
+
+        # Get relationships (user -> entity)
+        rels_result = await session.run(
+            """
+            MATCH (u:User)-[r]->(e:Entity) 
+            RETURN u.external_id as user, type(r) as relationship, e.name as entity, 
+                   properties(r) as properties
+            ORDER BY r.added_at DESC LIMIT 100
+            """
+        )
+        relationships = [dict(r) async for r in rels_result]
+
+        # Get reminders
+        reminders_result = await session.run(
+            """
+            MATCH (u:User)-[:HAS_REMINDER]->(r:Reminder)
+            RETURN u.external_id as user, r {.*, id: r.id} as reminder
+            ORDER BY r.scheduled_at DESC LIMIT 50
+            """
+        )
+        reminders = [dict(r) async for r in reminders_result]
+
+        # Get notes
+        notes_result = await session.run(
+            """
+            MATCH (u:User)-[:NOTED]->(n:Note)
+            OPTIONAL MATCH (n)-[:ABOUT]->(e:Entity)
+            RETURN u.external_id as user, n {.*, id: n.id} as note, collect(e.name) as related
+            ORDER BY n.created_at DESC LIMIT 50
+            """
+        )
+        notes = [dict(r) async for r in notes_result]
+
+        # Get conversation contexts
+        contexts_result = await session.run(
+            """
+            MATCH (u:User)-[:HAS_CONTEXT]->(c:ConversationContext)
+            RETURN u.external_id as user, c {.*, id: c.id} as context
+            ORDER BY c.created_at DESC LIMIT 20
+            """
+        )
+        contexts = [dict(r) async for r in contexts_result]
 
     def truncate(s: str, n: int = 80) -> str:
-        return (s[:n] + "...") if s and len(s) > n else (s or "")
+        if s is None:
+            return "-"
+        return (s[:n] + "...") if len(s) > n else s
 
-    def delete_btn(table_name: str, item_id: int) -> str:
-        return f'''<button class="btn-delete" 
-            hx-delete="/admin/api/{table_name}/{item_id}" 
-            hx-confirm="Delete this item?" 
-            hx-target="closest tr" 
-            hx-swap="delete">×</button>'''
+    def format_props(props: dict) -> str:
+        if not props:
+            return "-"
+        parts = []
+        for k, v in props.items():
+            if k in ("added_at", "completed_at") and v:
+                parts.append(f"{k}: {str(v)[:10]}")
+            elif v is not None:
+                parts.append(f"{k}: {truncate(str(v), 20)}")
+        return ", ".join(parts) if parts else "-"
 
-    # Users table with edit capability for phone number
+    # Build tables
     users_rows = ""
     for u in users:
-        users_rows += f'''<tr id="user-{u.id}">
-            <td>{u.id}</td>
-            <td>{u.external_id}</td>
-            <td>
-                <form hx-post="/admin/api/users/{u.id}" hx-swap="none" hx-on::after-request="this.classList.add('saved')">
-                    <input type="text" name="phone_number" value="{u.phone_number or ''}" 
-                           placeholder="+1234567890" class="inline-edit">
-                </form>
-            </td>
-            <td>{u.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("users", u.id)}</td>
+        users_rows += f'''<tr>
+            <td>{u.get("external_id", "-")}</td>
+            <td>{u.get("phone_number") or "-"}</td>
+            <td>{str(u.get("created_at", "-"))[:19]}</td>
         </tr>'''
 
-    # Lists table
-    lists_rows = ""
-    for lst in lists:
-        lists_rows += f'''<tr id="list-{lst.id}">
-            <td>{lst.id}</td>
-            <td>{lst.user_id}</td>
-            <td>{lst.name}</td>
-            <td>{lst.list_type or "-"}</td>
-            <td>{lst.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("lists", lst.id)}</td>
+    entities_rows = ""
+    for e in entities:
+        entities_rows += f'''<tr>
+            <td>{e.get("name", "-")}</td>
+            <td>{e.get("type") or "-"}</td>
+            <td>{str(e.get("created_at", "-"))[:19]}</td>
         </tr>'''
 
-    # Items table
-    items_rows = ""
-    for i in items:
-        items_rows += f'''<tr id="item-{i.id}">
-            <td>{i.id}</td>
-            <td>{i.list_id}</td>
-            <td>{truncate(i.content)}</td>
-            <td>{i.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("items", i.id)}</td>
+    rels_rows = ""
+    for r in relationships:
+        rels_rows += f'''<tr>
+            <td>{truncate(r.get("user", "-"), 20)}</td>
+            <td><span class="rel-type">{r.get("relationship", "-")}</span></td>
+            <td>{r.get("entity", "-")}</td>
+            <td>{format_props(r.get("properties", {}))}</td>
         </tr>'''
 
-    # Reminders table with editable status
     reminders_rows = ""
-    status_options = ["pending", "sent", "failed", "cancelled"]
     for r in reminders:
-        status_select = "".join(
-            f'<option value="{s}" {"selected" if r.status == s else ""}>{s}</option>'
-            for s in status_options
-        )
-        reminders_rows += f'''<tr id="reminder-{r.id}">
-            <td>{r.id}</td>
-            <td>{r.user_id}</td>
-            <td title="{r.content}">{truncate(r.content)}</td>
-            <td>{r.scheduled_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>
-                <form hx-post="/admin/api/reminders/{r.id}" hx-swap="none">
-                    <select name="status" class="inline-select" onchange="this.form.requestSubmit()">
-                        {status_select}
-                    </select>
-                </form>
-            </td>
-            <td>{r.retry_count}</td>
-            <td>{delete_btn("reminders", r.id)}</td>
+        rem = r.get("reminder", {})
+        reminders_rows += f'''<tr>
+            <td>{truncate(r.get("user", "-"), 20)}</td>
+            <td>{truncate(rem.get("content", "-"))}</td>
+            <td>{str(rem.get("scheduled_at", "-"))[:16]}</td>
+            <td><span class="status-{rem.get('status', 'pending')}">{rem.get("status", "-")}</span></td>
         </tr>'''
 
-    # Notes table
     notes_rows = ""
     for n in notes:
-        notes_rows += f'''<tr id="note-{n.id}">
-            <td>{n.id}</td>
-            <td>{n.user_id}</td>
-            <td title="{n.content}">{truncate(n.content)}</td>
-            <td>{n.tags or "-"}</td>
-            <td>{n.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("notes", n.id)}</td>
+        note = n.get("note", {})
+        related = [x for x in n.get("related", []) if x]
+        notes_rows += f'''<tr>
+            <td>{truncate(n.get("user", "-"), 20)}</td>
+            <td title="{note.get('content', '')}">{truncate(note.get("content", "-"))}</td>
+            <td>{", ".join(note.get("tags", [])) or "-"}</td>
+            <td>{", ".join(related) or "-"}</td>
         </tr>'''
 
-    # Conversations table
-    convos_rows = ""
-    for c in convos:
-        convos_rows += f'''<tr id="convo-{c.id}">
-            <td>{c.id}</td>
-            <td>{c.user_id}</td>
-            <td>{truncate(c.conversation_id or "-", 20)}</td>
-            <td title="{c.summary}">{truncate(c.summary)}</td>
-            <td>{c.created_at.strftime("%Y-%m-%d %H:%M")}</td>
-            <td>{delete_btn("conversations", c.id)}</td>
+    contexts_rows = ""
+    for c in contexts:
+        ctx = c.get("context", {})
+        contexts_rows += f'''<tr>
+            <td>{truncate(c.get("user", "-"), 20)}</td>
+            <td title="{ctx.get('summary', '')}">{truncate(ctx.get("summary", "-"))}</td>
+            <td>{str(ctx.get("created_at", "-"))[:16]}</td>
         </tr>'''
 
     html = f"""<!DOCTYPE html>
 <html>
 <head>
-    <title>Daphne Admin</title>
+    <title>Daphne Admin - Knowledge Graph</title>
     <meta charset="utf-8">
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/htmx/1.9.10/htmx.min.js" integrity="sha512-t2AIWzjl7CdnL4FWXlA8QOQZ4y4KSUGEHDHnPQBFYXpf/HaKkSNPSJRopq/XVDYCnlv/yQHZwfsTbPNDnjLNUg==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
     <style>
         body {{ font-family: system-ui, sans-serif; margin: 2rem; background: #1a1a2e; color: #eee; }}
         h1 {{ color: #00d4ff; }}
@@ -1017,29 +1001,23 @@ async def admin_dashboard(request: Request, token: str | None = None):
         th {{ background: #2a2a4e; }}
         tr:nth-child(even) {{ background: #222244; }}
         em {{ color: #888; }}
-        .btn-delete {{ 
-            background: #ff4757; color: white; border: none; border-radius: 4px; 
-            padding: 0.25rem 0.5rem; cursor: pointer; font-size: 1rem; 
+        .rel-type {{ 
+            background: #4a4a8e; padding: 0.2rem 0.5rem; border-radius: 4px; 
+            font-family: monospace; font-size: 0.9em;
         }}
-        .btn-delete:hover {{ background: #ff6b81; }}
-        .inline-edit {{ 
-            background: #2a2a4e; border: 1px solid #444; color: #eee; 
-            padding: 0.25rem; border-radius: 4px; width: 120px;
+        .status-pending {{ color: #ffa502; }}
+        .status-sent {{ color: #2ed573; }}
+        .status-failed {{ color: #ff4757; }}
+        .status-cancelled {{ color: #888; }}
+        .graph-hint {{
+            background: #2a2a4e; padding: 1rem; border-radius: 8px; margin: 1rem 0;
+            border-left: 4px solid #00d4ff;
         }}
-        .inline-edit:focus {{ border-color: #00d4ff; outline: none; }}
-        .inline-select {{
-            background: #2a2a4e; border: 1px solid #444; color: #eee;
-            padding: 0.25rem; border-radius: 4px;
-        }}
-        form {{ margin: 0; }}
-        form.saved .inline-edit {{ border-color: #2ed573; }}
-        .htmx-request {{ opacity: 0.5; }}
-        tr.htmx-swapping {{ opacity: 0; transition: opacity 0.2s; }}
     </style>
 </head>
 <body>
     <div style="display: flex; justify-content: space-between; align-items: center;">
-        <h1>🌸 Daphne Admin</h1>
+        <h1>🌸 Daphne Admin - Knowledge Graph</h1>
         <div>
             <button onclick="location.reload();" 
                     style="padding: 0.5rem 1rem; background: #00d4ff; border: none; border-radius: 4px; color: #000; cursor: pointer; margin-right: 0.5rem;">
@@ -1052,65 +1030,46 @@ async def admin_dashboard(request: Request, token: str | None = None):
         </div>
     </div>
     
+    <div class="graph-hint">
+        <strong>Graph Model:</strong> Users connect to Entities via typed relationships (WATCH, BUY, READ, etc.).
+        Properties on relationships track state (added_at, completed_at). No predefined lists - relationships ARE lists.
+    </div>
+    
     <h2>Users ({len(users)})</h2>
     <table>
-        <tr><th>ID</th><th>External ID</th><th>Phone</th><th>Created</th><th></th></tr>
-        {users_rows if users_rows else '<tr><td colspan="5"><em>No data</em></td></tr>'}
+        <tr><th>External ID</th><th>Phone</th><th>Created</th></tr>
+        {users_rows if users_rows else '<tr><td colspan="3"><em>No users yet</em></td></tr>'}
     </table>
     
-    <h2>Lists ({len(lists)})</h2>
+    <h2>Entities ({len(entities)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Name</th><th>Type</th><th>Created</th><th></th></tr>
-        {lists_rows if lists_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>Name</th><th>Type</th><th>Created</th></tr>
+        {entities_rows if entities_rows else '<tr><td colspan="3"><em>No entities yet</em></td></tr>'}
     </table>
     
-    <h2>List Items ({len(items)})</h2>
+    <h2>Relationships ({len(relationships)})</h2>
     <table>
-        <tr><th>ID</th><th>List ID</th><th>Content</th><th>Created</th><th></th></tr>
-        {items_rows if items_rows else '<tr><td colspan="5"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Relationship</th><th>Entity</th><th>Properties</th></tr>
+        {rels_rows if rels_rows else '<tr><td colspan="4"><em>No relationships yet</em></td></tr>'}
     </table>
     
     <h2>Reminders ({len(reminders)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Content</th><th>Scheduled</th><th>Status</th><th>Retries</th><th></th></tr>
-        {reminders_rows if reminders_rows else '<tr><td colspan="7"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Content</th><th>Scheduled</th><th>Status</th></tr>
+        {reminders_rows if reminders_rows else '<tr><td colspan="4"><em>No reminders yet</em></td></tr>'}
     </table>
     
     <h2>Notes ({len(notes)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Content</th><th>Tags</th><th>Created</th><th></th></tr>
-        {notes_rows if notes_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Content</th><th>Tags</th><th>Related To</th></tr>
+        {notes_rows if notes_rows else '<tr><td colspan="4"><em>No notes yet</em></td></tr>'}
     </table>
     
-    <h2>Conversations ({len(convos)})</h2>
+    <h2>Conversation Contexts ({len(contexts)})</h2>
     <table>
-        <tr><th>ID</th><th>User ID</th><th>Conv ID</th><th>Summary</th><th>Created</th><th></th></tr>
-        {convos_rows if convos_rows else '<tr><td colspan="6"><em>No data</em></td></tr>'}
+        <tr><th>User</th><th>Summary</th><th>Created</th></tr>
+        {contexts_rows if contexts_rows else '<tr><td colspan="3"><em>No contexts yet</em></td></tr>'}
     </table>
-    
-    <script>
-        // Add auth token to all htmx requests
-        document.body.addEventListener('htmx:configRequest', function(evt) {{
-            const token = localStorage.getItem('daphne_admin_token');
-            if (token) {{
-                evt.detail.headers['Authorization'] = 'Bearer ' + token;
-            }}
-            console.log('htmx request:', evt.detail.path, evt.detail.verb);
-        }});
-        
-        // Log errors
-        document.body.addEventListener('htmx:responseError', function(evt) {{
-            console.error('htmx error:', evt.detail.xhr.status, evt.detail.xhr.responseText);
-            alert('Error: ' + (evt.detail.xhr.responseText || 'Request failed'));
-        }});
-        
-        // Log successful deletes
-        document.body.addEventListener('htmx:afterSwap', function(evt) {{
-            if (evt.detail.requestConfig.verb === 'delete') {{
-                console.log('Deleted successfully');
-            }}
-        }});
-    </script>
 </body>
 </html>"""
 
@@ -1123,7 +1082,7 @@ async def health_check() -> dict[str, str]:
     return {"status": "healthy"}
 
 
-def run_webhook_server(host: str = "0.0.0.0", port: int = 8080, reload: bool = True):
+def run_webhook_server(host: str | None = None, port: int | None = None, reload: bool | None = None):
     """
     Run the webhook server.
 
@@ -1131,11 +1090,29 @@ def run_webhook_server(host: str = "0.0.0.0", port: int = 8080, reload: bool = T
     or behind a reverse proxy that routes to both.
 
     Args:
-        host: Host to bind to
-        port: Port to bind to
-        reload: Enable auto-reload on file changes (default: True)
+        host: Host to bind to (defaults to settings.webhook_host)
+        port: Port to bind to (defaults to settings.webhook_port)
+        reload: Enable auto-reload on file changes (default: False in production)
     """
+    import os
+
     import uvicorn
+
+    # Configure logging FIRST - critical for debugging
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
+
+    # Use settings if not overridden
+    host = host or settings.webhook_host
+    port = port or settings.webhook_port
+
+    # Default reload based on environment - disabled in production
+    if reload is None:
+        reload = os.environ.get("DEBUG", "").lower() in ("true", "1", "yes")
+
+    logger.info(f"Starting webhook server on {host}:{port} (reload={reload})")
 
     # Uvicorn reload requires an import string, not the app object
     if reload:
@@ -1146,8 +1123,8 @@ def run_webhook_server(host: str = "0.0.0.0", port: int = 8080, reload: bool = T
             reload=reload,
         )
     else:
-        # Direct app object works when reload is disabled
-        uvicorn.run(app, host=host, port=port, reload=reload)
+        # Direct app object works when reload is disabled (production)
+        uvicorn.run(app, host=host, port=port)
 
 
 if __name__ == "__main__":

@@ -8,23 +8,18 @@ This module handles:
 """
 
 import asyncio
-from datetime import datetime, timezone
-from typing import Optional
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .elevenlabs_client import ElevenLabsClient
+
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 
 from .config import settings
-from .database import (
-    get_session,
-    get_due_reminders,
-    update_reminder_status,
-    increment_reminder_retry,
-    ReminderStatus,
-    Reminder,
-    User,
-)
+from .database import ReminderStatus, get_due_reminders, update_reminder_status
 
 logger = logging.getLogger(__name__)
 
@@ -39,8 +34,8 @@ class ReminderScheduler:
 
     def __init__(
         self,
-        elevenlabs_client: Optional["ElevenLabsClient"] = None,
-        sms_client: Optional["SMSClient"] = None,
+        elevenlabs_client: "ElevenLabsClient | None" = None,
+        sms_client: "SMSClient | None" = None,
     ):
         self.scheduler = AsyncIOScheduler()
         self.elevenlabs_client = elevenlabs_client
@@ -79,72 +74,75 @@ class ReminderScheduler:
         """Check for due reminders and dispatch them."""
         logger.debug("Checking for due reminders...")
 
-        async with await get_session() as session:
-            due_reminders = await get_due_reminders(session)
+        due_reminders = await get_due_reminders()
 
-            if not due_reminders:
-                return
+        if not due_reminders:
+            return
 
-            logger.info(f"Found {len(due_reminders)} due reminders")
+        logger.info(f"Found {len(due_reminders)} due reminders")
 
-            for reminder in due_reminders:
-                await self._dispatch_reminder(session, reminder)
+        for item in due_reminders:
+            await self._dispatch_reminder(item)
 
-    async def _dispatch_reminder(self, session, reminder: Reminder):
+    async def _dispatch_reminder(self, item: dict):
         """
         Dispatch a single reminder.
 
-        Attempts ElevenLabs outbound call first, falls back to SMS if configured.
+        Attempts SMS first (if configured), falls back to ElevenLabs call.
         """
-        logger.info(f"Dispatching reminder {reminder.id}: {reminder.content[:50]}...")
+        reminder = item["reminder"]
+        user_external_id = item["user_external_id"]
+        phone_number = item.get("phone_number")
 
-        # Load the user to get contact info
-        user = await session.get(User, reminder.user_id)
+        reminder_id = reminder["id"]
+        content = reminder["content"]
+
+        logger.info(f"Dispatching reminder {reminder_id}: {content[:50]}...")
 
         try:
             # Try SMS first (preferred method)
-            if self.sms_client and user.phone_number:
-                success = await self._send_via_sms(reminder, user)
+            if self.sms_client and phone_number:
+                success = await self._send_via_sms(content, phone_number)
                 if success:
-                    await update_reminder_status(session, reminder.id, ReminderStatus.SENT)
-                    logger.info(f"Reminder {reminder.id} sent via SMS")
+                    await update_reminder_status(reminder_id, ReminderStatus.SENT)
+                    logger.info(f"Reminder {reminder_id} sent via SMS")
                     return
 
             # Fallback to ElevenLabs outbound call
-            if self.elevenlabs_client and user.phone_number:
-                success = await self._send_via_elevenlabs(reminder, user)
+            if self.elevenlabs_client and phone_number:
+                success = await self._send_via_elevenlabs(
+                    user_external_id, phone_number, content
+                )
                 if success:
-                    await update_reminder_status(session, reminder.id, ReminderStatus.SENT)
-                    logger.info(f"Reminder {reminder.id} sent via ElevenLabs")
+                    await update_reminder_status(reminder_id, ReminderStatus.SENT)
+                    logger.info(f"Reminder {reminder_id} sent via ElevenLabs")
                     return
 
-            # If we got here, delivery failed - increment retry count
-            new_count = await increment_reminder_retry(session, reminder.id)
+            # If we got here, delivery failed
+            retry_count = reminder.get("retry_count", 0) + 1
 
-            # Check retry limit
-            if new_count >= settings.reminder_retry_attempts:
+            if retry_count >= settings.reminder_retry_attempts:
                 await update_reminder_status(
-                    session,
-                    reminder.id,
+                    reminder_id,
                     ReminderStatus.FAILED,
                     error_message="Max retries exceeded",
-                    increment_retry=False,  # Already incremented above
                 )
-                logger.error(f"Reminder {reminder.id} failed after max retries")
+                logger.error(f"Reminder {reminder_id} failed after max retries")
             else:
-                # Will retry on next check
                 logger.warning(
-                    f"Reminder {reminder.id} failed, will retry "
-                    f"({new_count}/{settings.reminder_retry_attempts})"
+                    f"Reminder {reminder_id} failed, will retry "
+                    f"({retry_count}/{settings.reminder_retry_attempts})"
                 )
 
         except Exception as e:
-            logger.exception(f"Error dispatching reminder {reminder.id}: {e}")
+            logger.exception(f"Error dispatching reminder {reminder_id}: {e}")
             await update_reminder_status(
-                session, reminder.id, ReminderStatus.FAILED, error_message=str(e)
+                reminder_id, ReminderStatus.FAILED, error_message=str(e)
             )
 
-    async def _send_via_elevenlabs(self, reminder: Reminder, user) -> bool:
+    async def _send_via_elevenlabs(
+        self, user_external_id: str, phone_number: str, content: str
+    ) -> bool:
         """
         Send reminder via ElevenLabs outbound call.
 
@@ -153,22 +151,16 @@ class ReminderScheduler:
         if not self.elevenlabs_client:
             return False
 
-        if not user.phone_number:
-            logger.warning(f"No phone number for user {user.external_id}")
+        if not phone_number:
+            logger.warning(f"No phone number for user {user_external_id}")
             return False
 
         try:
-            # Get user name from metadata if available
-            user_name = None
-            if user.metadata_:
-                user_name = user.metadata_.get("name")
-
             # Initiate outbound call
             await self.elevenlabs_client.initiate_reminder_call(
-                user_id=user.external_id,
-                phone_number=user.phone_number,
-                reminder_content=reminder.content,
-                user_name=user_name,
+                user_id=user_external_id,
+                phone_number=phone_number,
+                reminder_content=content,
             )
             return True
 
@@ -176,19 +168,19 @@ class ReminderScheduler:
             logger.error(f"ElevenLabs call failed: {e}")
             return False
 
-    async def _send_via_sms(self, reminder: Reminder, user) -> bool:
+    async def _send_via_sms(self, content: str, phone_number: str) -> bool:
         """
         Send reminder via SMS as fallback.
 
         Returns True if successful.
         """
-        if not self.sms_client or not user.phone_number:
+        if not self.sms_client or not phone_number:
             return False
 
         try:
             await self.sms_client.send_message(
-                to=user.phone_number,
-                body=f"Reminder: {reminder.content}",
+                to=phone_number,
+                body=f"Reminder: {content}",
             )
             return True
 
@@ -246,7 +238,7 @@ class SMSClient:
 
 
 # Singleton scheduler instance
-_scheduler: Optional[ReminderScheduler] = None
+_scheduler: ReminderScheduler | None = None
 
 
 def get_scheduler() -> ReminderScheduler:
@@ -258,7 +250,7 @@ def get_scheduler() -> ReminderScheduler:
 
 
 async def start_scheduler(
-    elevenlabs_client: Optional["ElevenLabsClient"] = None,
+    elevenlabs_client: "ElevenLabsClient | None" = None,
 ):
     """
     Start the reminder scheduler with optional clients.
@@ -277,4 +269,3 @@ async def start_scheduler(
     _scheduler.start()
 
     return _scheduler
-

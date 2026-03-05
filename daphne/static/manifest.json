@@ -1,0 +1,10 @@
+{
+  "name": "Daphne",
+  "short_name": "Daphne",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#111",
+  "theme_color": "#111",
+  "orientation": "portrait-primary",
+  "icons": []
+}
